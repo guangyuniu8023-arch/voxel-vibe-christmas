@@ -42,12 +42,14 @@ from config_schema import (
     build_render_config,
     resolve_canvas_size,
 )
+from depth_occlusion import get_depth_engine
 from gpu_renderer import VoxelSceneRenderer
 from matrix_outro import MatrixOutroRenderer
 from media_io import (
     VideoWriter,
     apply_night_grade,
     composite_scene_frame,
+    compute_content_box,
     estimate_camera_motion,
     extract_video_frames,
     find_ffmpeg,
@@ -690,6 +692,11 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Disable ModernGL GPU renderer and force pure-NumPy software fallback.",
     )
     parser.add_argument(
+        "--no-occlusion",
+        action="store_true",
+        help="Disable 3D depth/human foreground Z-occlusion compositing (default: enabled).",
+    )
+    parser.add_argument(
         "--no-qa",
         action="store_true",
         help="Skip generating the 3x3 qa_keyframes.jpg contact sheet.",
@@ -858,6 +865,10 @@ def _merge_raw_config(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         raw["matrix_outro"] = False
     raw.setdefault("matrix_outro", False)
 
+    if args.no_occlusion:
+        raw["occlusion"] = False
+    raw.setdefault("occlusion", True)
+
     prefer_gpu = (not args.no_gpu) and bool(raw.get("prefer_gpu", True))
     return raw, prefer_gpu
 
@@ -919,7 +930,15 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
     log(f"Resolved canvas: {width}x{height} @ {raw_cfg['fps']} fps")
 
     first_frames: list[np.ndarray] = []
+    content_boxes: list[tuple[float, float, float, float]] = []
     for p, info in zip(raw_cfg["inputs"], probed_inputs):
+        cbox = compute_content_box(
+            int(info.get("width", width)),
+            int(info.get("height", height)),
+            width,
+            height,
+        )
+        content_boxes.append(cbox)
         if info.get("is_video"):
             frames0 = extract_video_frames(
                 p, ffmpeg=ffmpeg, target_w=width, target_h=height, fps=10, num_frames=1, start_sec=0.0
@@ -927,6 +946,25 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
             first_frames.append(frames0[0])
         else:
             first_frames.append(load_image_rgb(p, width, height))
+
+    # 2b. Offline pure-CPU 3D depth, horizontal plane detection & foreground human matte analysis
+    use_occlusion = bool(raw_cfg.get("occlusion", True))
+    depth_engine = get_depth_engine(ASSETS_DIR)
+    scene_analyses: list[dict[str, Any]] = []
+    for p, frm, cbox in zip(raw_cfg["inputs"], first_frames, content_boxes):
+        if use_occlusion and (depth_engine.depth_available or depth_engine.human_available):
+            t_an = time.perf_counter()
+            an = depth_engine.analyze_scene(frm, content_box=cbox)
+            log(
+                f"3D depth+plane analysis for {Path(p).name}: "
+                f"depth={an['depth_map'] is not None} human={float(np.max(an['human_mask'])):.2f} "
+                f"box={cbox} ({(time.perf_counter() - t_an) * 1000.0:.0f}ms)"
+            )
+            scene_analyses.append(an)
+        else:
+            scene_analyses.append(
+                {"depth_map": None, "human_mask": None, "plane_map": None, "content_box": cbox}
+            )
 
     # 3. Load reference beats or detect custom BGM beats
     est_mode = raw_cfg.get("mode", "auto")
@@ -945,7 +983,7 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
 
     # 4. Build normalized RenderConfig (scenes, anchors, neon strips, flashbacks, beats)
     config: RenderConfig = build_render_config(
-        raw_cfg, probed_inputs, first_frames, beats_info
+        raw_cfg, probed_inputs, first_frames, beats_info, scene_analyses=scene_analyses
     )
     # Respect resolved output paths explicitly
     config.out_mp4 = raw_cfg["out_mp4"]
@@ -965,10 +1003,47 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
         f"matrix_outro={config.matrix_outro}"
     )
 
-    # Map source_path -> first_frame for instant cold-open / fallback preview rendering
+    # Map source_path -> first_frame & analysis for instant cold-open / static occlusion precomputation
     first_frame_by_path: dict[str, np.ndarray] = {
         p: frm for p, frm in zip(raw_cfg["inputs"], first_frames)
     }
+    analysis_by_path: dict[str, dict[str, Any]] = {
+        p: an for p, an in zip(raw_cfg["inputs"], scene_analyses)
+    }
+
+    # Precompute per-scene static foreground occlusion masks ONCE (0ms/frame in still-photo loop!)
+    static_occ_by_scene: dict[int, Optional[np.ndarray]] = {}
+    for sc in config.scenes:
+        an = analysis_by_path.get(sc.source_path) or {}
+        cbox = tuple(getattr(sc, "content_box", an.get("content_box", (0.0, 0.0, 1.0, 1.0))))
+        if sc.anchors:
+            h0 = sc.anchors[0]
+            if use_occlusion and (an.get("depth_map") is not None or an.get("human_mask") is not None):
+                static_occ_by_scene[sc.index] = depth_engine.build_occlusion_mask(
+                    depth_map=an.get("depth_map"),
+                    human_mask=an.get("human_mask"),
+                    anchor_x=float(h0.x),
+                    anchor_y=float(h0.y),
+                    anchor_scale=float(h0.scale),
+                    content_box=cbox,
+                    out_hw=(config.height, config.width),
+                    rgb=first_frame_by_path.get(sc.source_path),
+                )
+            elif cbox != (0.0, 0.0, 1.0, 1.0):
+                # Still enforce strict content_box clipping so trees never bleed onto letterbox bars
+                static_occ_by_scene[sc.index] = depth_engine.build_occlusion_mask(
+                    depth_map=None,
+                    human_mask=None,
+                    anchor_x=float(h0.x),
+                    anchor_y=float(h0.y),
+                    anchor_scale=float(h0.scale),
+                    content_box=cbox,
+                    out_hw=(config.height, config.width),
+                )
+            else:
+                static_occ_by_scene[sc.index] = None
+        else:
+            static_occ_by_scene[sc.index] = None
 
     # 5. Initialize 3D Voxel Renderer & Matrix Outro Renderer
     mono_font = _find_mono_font()
@@ -1036,6 +1111,7 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
             res["overlay_rgba"],
             res["reflection_rgba"],
             bloom_intensity=0.72 + 0.14 * beat_pulse,
+            occlusion_mask=static_occ_by_scene.get(scene.index),
         )
 
     # Pre-plan QA capture checkpoints
@@ -1062,6 +1138,10 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
     loaded_scene_idx: Optional[int] = None
     loaded_frames: list[np.ndarray] = []
     loaded_cam_offsets: list[tuple[float, float, float]] = []
+    vid_depth_cache: Optional[np.ndarray] = None
+    vid_human_cache: Optional[np.ndarray] = None
+    vid_depth_frame: int = -999
+    vid_human_frame: int = -999
 
     try:
         with tempfile.TemporaryDirectory(prefix="voxel_vibe_") as work_dir:
@@ -1160,6 +1240,10 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
                                 seed=config.seed,
                             )
                             loaded_scene_idx = active_scene.index
+                            vid_depth_cache = None
+                            vid_human_cache = None
+                            vid_depth_frame = -999
+                            vid_human_frame = -999
 
                         scene_time = max(0.0, t - active_scene.start_t)
                         scene_dur = max(0.5, active_scene.end_t - active_scene.start_t)
@@ -1208,11 +1292,47 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
                                 sy / max(config.height, 1),
                             )
 
+                        # Resolve foreground/background 3D Z-occlusion matte
+                        if active_scene.is_video and active_scene.anchors and use_occlusion and (
+                            depth_engine.depth_available or depth_engine.human_available
+                        ):
+                            cbox_act = tuple(getattr(active_scene, "content_box", (0.0, 0.0, 1.0, 1.0)))
+                            if depth_engine.depth_available and (
+                                vid_depth_cache is None or (local_idx - vid_depth_frame) >= 6
+                            ):
+                                vid_depth_cache = depth_engine.predict_depth(raw_bg, content_box=cbox_act)
+                                vid_depth_frame = local_idx
+                            if depth_engine.human_available and (
+                                vid_human_cache is None or (local_idx - vid_human_frame) >= 2
+                            ):
+                                vid_human_cache = depth_engine.predict_human_mask(
+                                    raw_bg, content_box=cbox_act, refine=True
+                                )
+                                vid_human_frame = local_idx
+                            h0_v = active_scene.anchors[0]
+                            dx_c, dy_c, sc_c = float(cam_off[0]), float(cam_off[1]), float(cam_off[2])
+                            live_ax = 0.5 + (float(h0_v.x) - 0.5) * sc_c + dx_c
+                            live_ay = 0.5 + (float(h0_v.y) - 0.5) * sc_c + dy_c
+                            live_sc = max(0.05, float(h0_v.scale) * sc_c)
+                            occ_mask = depth_engine.build_occlusion_mask(
+                                depth_map=vid_depth_cache,
+                                human_mask=vid_human_cache,
+                                anchor_x=live_ax,
+                                anchor_y=live_ay,
+                                anchor_scale=live_sc,
+                                content_box=cbox_act,
+                                out_hw=(config.height, config.width),
+                                rgb=raw_bg,
+                            )
+                        else:
+                            occ_mask = static_occ_by_scene.get(active_scene.index)
+
                         composite_rgb = composite_scene_frame(
                             graded_bg,
                             res["overlay_rgba"],
                             res["reflection_rgba"],
                             bloom_intensity=0.72 + 0.14 * beat_pulse,
+                            occlusion_mask=occ_mask,
                         )
 
                         # Save peak-bloom window frames of earlier scenes for zero-cost flashback strobe
@@ -1293,6 +1413,7 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
                 "horizon_y": round(float(getattr(sc, "horizon_y", 0.50)), 4),
                 "vp_x": round(float(getattr(sc, "vp_x", 0.50)), 4),
                 "camera_pitch_deg": round(float(getattr(sc, "camera_pitch_deg", 0.0)), 2),
+                "content_box": [round(float(v), 4) for v in getattr(sc, "content_box", (0.0, 0.0, 1.0, 1.0))],
             },
             "anchors": [
                 {
@@ -1331,6 +1452,11 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
         "y": round(float(hero_anchor.y), 4) if hero_anchor else None,
         "scale": round(float(hero_anchor.scale), 4) if hero_anchor else None,
         "placements": placements,
+        "depth_occlusion": {
+            "enabled": bool(use_occlusion),
+            "depth_model_loaded": bool(depth_engine.depth_available),
+            "human_model_loaded": bool(depth_engine.human_available),
+        },
         "renderer_backend": backend_name,
         "render_seconds": render_seconds,
     }

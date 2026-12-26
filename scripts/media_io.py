@@ -166,6 +166,37 @@ def probe_media(path: str, ffmpeg: str) -> dict:
     }
 
 
+def compute_content_box(
+    src_w: int,
+    src_h: int,
+    target_w: int,
+    target_h: int,
+) -> tuple[float, float, float, float]:
+    """Return normalized active `(x0, y0, x1, y1)` content rect after zero-crop contain fit.
+
+    Matches exact geometry of `load_image_rgb` and `extract_video_frames`: returns
+    `(0.0, 0.0, 1.0, 1.0)` when aspect ratios match within 2.5%, or the exact inner unpadded
+    photo/video bounds when mixed-aspect inputs are pillarboxed/letterboxed.
+    """
+    sw, sh = max(1, int(src_w)), max(1, int(src_h))
+    tw, th = max(1, int(target_w)), max(1, int(target_h))
+    src_ar = sw / float(sh)
+    dst_ar = tw / float(th)
+    if abs(src_ar - dst_ar) <= 0.025:
+        return (0.0, 0.0, 1.0, 1.0)
+    scale = min(tw / float(sw), th / float(sh))
+    nw = max(2, int(round(sw * scale)))
+    nh = max(2, int(round(sh * scale)))
+    ox = (tw - nw) // 2
+    oy = (th - nh) // 2
+    return (
+        round(ox / float(tw), 5),
+        round(oy / float(th), 5),
+        round((ox + nw) / float(tw), 5),
+        round((oy + nh) / float(th), 5),
+    )
+
+
 def load_image_rgb(path: str, target_w: int, target_h: int) -> np.ndarray:
     """Load an image Unicode-safely with EXIF transpose and ZERO-CROP aspect-preserving fit -> (H, W, 3) uint8 RGB."""
     p = Path(path).expanduser().resolve()
@@ -681,9 +712,12 @@ def apply_bloom(
     overlay_rgba: np.ndarray,
     threshold: float = 0.52,
     intensity: float = 0.75,
+    vis_mask_u8: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compute ultra-fast quarter-res multi-scale OpenCV Gaussian bloom/halation on bright RGBA pixels.
 
+    When `vis_mask_u8` (`255` = visible, `0` = occluded by foreground object or outside content_box)
+    is provided, hidden voxels do not emit bloom and bloom never paints over foreground occluders.
     Returns `(H, W, 3)` uint8 additive glow RGB buffer (~4-6ms @ 1080p on pure CPU).
     """
     h, w = overlay_rgba.shape[:2]
@@ -696,6 +730,9 @@ def apply_bloom(
 
     rgb4 = ov4[:, :, :3].astype(np.float32) * (1.0 / 255.0)
     a4 = ov4[:, :, 3:4].astype(np.float32) * (1.0 / 255.0)
+    if vis_mask_u8 is not None and vis_mask_u8.shape[:2] == (h, w):
+        v4 = cv2.resize(vis_mask_u8, (w4, h4), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+        a4 = a4 * v4[:, :, None]
     premul4 = rgb4 * a4
 
     luma4 = 0.2126 * premul4[:, :, 0] + 0.7152 * premul4[:, :, 1] + 0.0722 * premul4[:, :, 2]
@@ -711,7 +748,11 @@ def apply_bloom(
     glow4 *= float(intensity)
     np.clip(glow4, 0.0, 1.0, out=glow4)
     glow4_u8 = (glow4 * 255.0 + 0.5).astype(np.uint8)
-    return cv2.resize(glow4_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+    glow_full = cv2.resize(glow4_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+    if vis_mask_u8 is not None and vis_mask_u8.shape[:2] == (h, w):
+        vis3 = cv2.cvtColor(vis_mask_u8, cv2.COLOR_GRAY2RGB)
+        glow_full = cv2.multiply(glow_full, vis3, scale=1.0 / 255.0)
+    return glow_full
 
 
 def _alpha_bbox(alpha_u8: np.ndarray) -> Optional[tuple[int, int, int, int]]:
@@ -740,9 +781,26 @@ def composite_scene_frame(
     overlay_rgba: np.ndarray,
     reflection_rgba: np.ndarray,
     bloom_intensity: float = 0.72,
+    occlusion_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Fast ROI + SIMD uint8 composite of wet-ground reflection, 3D voxel overlay, and bloom."""
+    """Fast ROI + SIMD uint8 composite of wet-ground reflection, 3D voxel overlay, and bloom.
+
+    When `occlusion_mask` (`(H, W)` float32 in `[0, 1]`, `1.0` = foreground occluder closer than
+    the 3D tree or outside active content_box) is provided, foreground objects cleanly occlude
+    reflection, 3D voxels/gifts/ribs, AND bloom glow with zero halo bleeding.
+    """
     out = graded_bg_rgb.copy()
+    h, w = out.shape[:2]
+
+    vis_u8: Optional[np.ndarray] = None
+    if occlusion_mask is not None and occlusion_mask.size > 0:
+        om = (
+            cv2.resize(occlusion_mask.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+            if occlusion_mask.shape[:2] != (h, w)
+            else occlusion_mask
+        )
+        if float(np.max(om)) > 0.005:
+            vis_u8 = np.clip((1.0 - om) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
     # 1. Wet-ground mirrored reflection & bounce light via SIMD uint8 screen+add inside tight ROI
     if reflection_rgba is not None and reflection_rgba.size > 0:
@@ -752,7 +810,10 @@ def composite_scene_frame(
             y0, y1, x0, x1 = rbbox
             bg_roi = out[y0:y1, x0:x1]
             r_rgb = reflection_rgba[y0:y1, x0:x1, :3]
-            r_a3 = cv2.cvtColor(r_a_full[y0:y1, x0:x1], cv2.COLOR_GRAY2RGB)
+            r_a_roi = r_a_full[y0:y1, x0:x1]
+            if vis_u8 is not None:
+                r_a_roi = cv2.multiply(r_a_roi, vis_u8[y0:y1, x0:x1], scale=1.0 / 255.0)
+            r_a3 = cv2.cvtColor(r_a_roi, cv2.COLOR_GRAY2RGB)
             refl = cv2.multiply(r_rgb, r_a3, scale=0.92 / 255.0)
             inv_bg = cv2.bitwise_not(bg_roi)
             screen_add = cv2.multiply(inv_bg, refl, scale=0.88 / 255.0)
@@ -766,13 +827,21 @@ def composite_scene_frame(
             y0, y1, x0, x1 = obbox
             bg_roi = out[y0:y1, x0:x1].astype(np.uint16)
             o_rgb = overlay_rgba[y0:y1, x0:x1, :3].astype(np.uint16)
-            a16 = o_a_full[y0:y1, x0:x1, None].astype(np.uint16)
+            o_a_roi = o_a_full[y0:y1, x0:x1]
+            if vis_u8 is not None:
+                o_a_roi = cv2.multiply(o_a_roi, vis_u8[y0:y1, x0:x1], scale=1.0 / 255.0)
+            a16 = o_a_roi[:, :, None].astype(np.uint16)
             inv_a16 = 255 - a16
             out[y0:y1, x0:x1] = ((bg_roi * inv_a16 + o_rgb * a16 + 127) // 255).astype(np.uint8)
 
             # 3. Quarter-res multi-scale luminous bloom/halation via SIMD uint8 screen+add
             if bloom_intensity > 1e-4:
-                glow_u8 = apply_bloom(overlay_rgba, threshold=0.50, intensity=bloom_intensity)
+                glow_u8 = apply_bloom(
+                    overlay_rgba,
+                    threshold=0.50,
+                    intensity=bloom_intensity,
+                    vis_mask_u8=vis_u8,
+                )
                 inv_out = cv2.bitwise_not(out)
                 screen_glow = cv2.multiply(inv_out, glow_u8, scale=0.88 / 255.0)
                 out = cv2.addWeighted(cv2.add(out, screen_glow), 1.0, glow_u8, 0.18, 0.0)

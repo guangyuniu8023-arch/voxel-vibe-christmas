@@ -11,9 +11,10 @@
 - **视频锚点平面动态单应性跟踪 & 静图电影感运镜双引擎**：
   - **视频输入**：基于树底座所在真实平面执行前后向稀疏光流（Forward-Backward LK）+ `RANSAC` 平面单应性矩阵（Homography）动态跟踪，逐帧投影真实锚点与局部透视尺度，手持推拉摇移、旋转或走动时树体与倒影始终牢牢锁在原平面上不滑动。
   - **照片输入**：自动生成逼真的手持微漂移、柔和推镜与开场低机位仰拍揭示（Scene 1 Tilt-Up），让静图也拥有真实街拍实景质感。
-- **默认单主树 + 场景透视求解与真实平面随机落位**：
-  - 自动基于纯 CPU 斜线灭点共识与建筑竖线 3 点透视收敛解算画面地平线 `horizon_y`、主灭点 `vp_x` 与相机俯仰角 `camera_pitch_deg`，强制落点位于地平线下方真实水平平面（广场地砖、人行道、雪地、桌面、露台或湿润路面，避开天空、竖墙与人脸/前景主体），严格按小孔透视规律 `scale ∝ (y - horizon_y)` 匹配真实比例，并同步驱动 3D 虚拟相机俯仰角、3D 投影地面波纹环、近地接触阴影与湿地面倒影压扁比例。
-  - 默认**优先圣诞树且每个素材互不重样**：1~3 个素材优先从 3 款圣诞树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree`）中随机不重复抽取，第 4~8 个素材再依次补齐不重样的 `pink_sakura` / `cyan_bonsai` / `autumn_ginkgo` / `mini_pine` / `frosted_magnolia`，并在 stdout JSON 输出 `seed`、`perspective` 与 `(archetype, x, y, scale)` 便于锁定复现。如需全圣诞树可传 `--preset christmas_pure`，如需多树群组可传 `--multi-tree`。
+- **默认大气单主树 + 3D 水平平面锚定 + 像素级前后景遮挡**：
+  - 随包集成纯 CPU 离线 Apache-2.0 `Depth Anything V2 Small` FP16（分片内存直载，零磁盘写入）与 `PP-HumanSeg V2` 引擎，自动计算场景 3D 逆深度图、真实水平地面平面图（`∂D/∂y > 0`、`|∂D/∂x| ≈ 0`）与前景人像精细遮罩；结合霍夫灭点共识与深度平面线性回归精准求解地平线 `horizon_y` 与相机俯仰角 `camera_pitch_deg`，严格在有效画面区域 `content_box` 内选位（绝不落到混排画幅的模糊柱边/黑边），按真实透视深度赋予大气实景尺寸（`scale ≈ 0.46–0.70`）。
+  - **电影级前后遮挡关系**：比树更近的前景人物、发丝、背包、长椅、花盆、车体或前景枝叶会自然遮挡在 3D 圣诞树、礼盒、倒影与 Bloom 辉光前方，背景建筑与远景人物留在树后，空间纵深与真实感拉满（视频模式同步逐帧更新动态遮挡）。
+  - 默认**优先圣诞树且每个素材互不重样**：1~3 个素材优先从 3 款圣诞树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree`）中随机不重复抽取，第 4~8 个素材再依次补齐不重样的 `pink_sakura` / `cyan_bonsai` / `autumn_ginkgo` / `mini_pine` / `frosted_magnolia`，并在 stdout JSON 输出 `seed`、`perspective`（含 `content_box`）与 `(archetype, x, y, scale)` 便于锁定复现。如需全圣诞树可传 `--preset christmas_pure`，如需多树群组可传 `--multi-tree`。
 - **零裁剪自适应画幅 & 纯树相关动效**：
   - **绝不裁剪上传素材**：`--aspect auto` 默认严格按原图/原视频原始比例自适应（静图不做伪放大裁剪/伪摇镜，也不强行套暗夜滤镜，100% 保留原片构图与色彩）。
   - **纯树动效默认零干扰**：默认只保留与树直接相关的 1:1 弹性生长动效、近地接触阴影与湿反射；全屏飘雪/花瓣、墙面霓虹条、天空流星、开场三闪、半拍闪回与代码雨均默认关闭（需要时再通过对应开关开启）。
@@ -28,9 +29,11 @@
 - [`scripts/voxel_archetypes.py`](./scripts/voxel_archetypes.py) — 8 种 3D 微立方体素树、礼盒、飞檐肋骨骨架与 3D HUD 盒程序化生成器
 - [`scripts/gpu_renderer.py`](./scripts/gpu_renderer.py) — 3D 微立方体素、镜像湿倒影、霓虹灯带与彗星渲染引擎（纯 CPU 矢量化路径免 GPU/OpenGL 开箱即用；环境支持时自动启用 ModernGL 加速）
 - [`scripts/matrix_outro.py`](./scripts/matrix_outro.py) — 矢量化等宽霓虹绿 ASCII 代码雨与孤星溶解渲染器
-- [`scripts/config_schema.py`](./scripts/config_schema.py) — 配置数据模型、画幅自适应与基于视觉边缘/地面的智能锚点摆放
-- [`scripts/media_io.py`](./scripts/media_io.py) — 跨平台 FFmpeg 查找/解码/封装、光流镜头追踪、夜景调色与多尺度 Bloom 辉光
+- [`scripts/depth_occlusion.py`](./scripts/depth_occlusion.py) — 纯 CPU 离线 `Depth Anything V2 Small` + `PP-HumanSeg V2` 3D 深度、水平平面检测与前后景 Z-Occlusion 遮挡引擎
+- [`scripts/config_schema.py`](./scripts/config_schema.py) — 配置数据模型、零裁剪画幅自适应、3D 平面透视求解与智能锚点摆放
+- [`scripts/media_io.py`](./scripts/media_io.py) — 跨平台 FFmpeg 查找/解码/封装、光流平面单应性追踪、前景遮挡合成与多尺度 Bloom 辉光
 - [`scripts/audio_engine.py`](./scripts/audio_engine.py) — 原片节拍表、自定义音乐 BPM 检测与程序化圣诞/魔法/Matrix 音效合成
+- [`assets/depth-anything-v2-small.onnx.part0..4`](./assets/) & [`assets/pphumanseg.onnx`](./assets/pphumanseg.onnx) — 离线 Apache-2.0 单目深度与人像遮罩模型（纯内存分片重组）
 - [`assets/reference.m4a`](./assets/reference.m4a) & [`assets/reference_beats.json`](./assets/reference_beats.json) — 21.00s 原声配乐与 147.7 BPM 精确节拍切镜表
 - [`assets/fonts/`](./assets/fonts/) — `JetBrainsMono-Bold.ttf`、`SpaceGrotesk-Bold.ttf`（OFL）
 - [`requirements.txt`](./requirements.txt) — Python 依赖列表

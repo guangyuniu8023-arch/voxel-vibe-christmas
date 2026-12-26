@@ -2901,7 +2901,32 @@ class VoxelSceneRenderer:
 
         # 3. Fast SIMD uint8 Tight-ROI Combine: 3D premul + additive glow + PIL HUD tags -> straight RGBA uint8
         overlay_rgba = np.zeros((self.height, self.width, 4), dtype=np.uint8)
-        final_roi = _clip_roi(_union_roi(_union_roi(comb_roi, glow_roi), label_roi), self.width, self.height)
+        # Ensure perspective ground AO contact shadow is never clipped by tight voxel ROI!
+        shadow_roi: Optional[tuple[int, int, int, int]] = None
+        for st in states:
+            vis_sh = max(st["g"], st["mast_alpha"] * 0.35)
+            if vis_sh <= 0.02:
+                continue
+            ga = float(st.get("ground_aspect", 0.24))
+            s_rx = max(16.0, st["scale_px"] * (0.16 + 0.25 * vis_sh))
+            s_ry = max(4.0, s_rx * ga * 0.96)
+            scx = st["anchor_px"]
+            scy = st["anchor_py"] + max(1.0, s_ry * 0.14)
+            shadow_roi = _union_roi(
+                shadow_roi,
+                (
+                    int(math.floor(scx - s_rx)) - 2,
+                    int(math.floor(scy - s_ry)) - 2,
+                    int(math.ceil(scx + s_rx)) + 3,
+                    int(math.ceil(scy + s_ry)) + 3,
+                ),
+            )
+
+        final_roi = _clip_roi(
+            _union_roi(_union_roi(_union_roi(comb_roi, glow_roi), label_roi), shadow_roi),
+            self.width,
+            self.height,
+        )
         if final_roi is not None:
             ux0, uy0, ux1, uy1 = final_roi
             comb_slice = combined_premul_u8[uy0:uy1, ux0:ux1]
@@ -2916,16 +2941,17 @@ class VoxelSceneRenderer:
             premul_a = cv2.add(comb_a, add_a)
 
             # Perspective-foreshortened ground AO contact shadow (`dst_under` beneath voxels/gifts, never darkens tree!)
+            # Two-lobe contact shadow (tight dark umbra right under trunk/gifts + soft wide outer penumbra)
             rh_f, rw_f = premul_a.shape[:2]
             for st in states:
                 vis_sh = max(st["g"], st["mast_alpha"] * 0.35)
                 if vis_sh <= 0.02:
                     continue
                 ga = float(st.get("ground_aspect", 0.24))
-                s_rx = max(14.0, st["scale_px"] * (0.14 + 0.21 * vis_sh))
-                s_ry = max(3.5, s_rx * ga * 0.92)
+                s_rx = max(16.0, st["scale_px"] * (0.16 + 0.25 * vis_sh))
+                s_ry = max(4.0, s_rx * ga * 0.96)
                 scx = st["anchor_px"] - ux0
-                scy = st["anchor_py"] + max(1.0, s_ry * 0.12) - uy0
+                scy = st["anchor_py"] + max(1.0, s_ry * 0.14) - uy0
                 sx0 = max(0, int(math.floor(scx - s_rx)))
                 sx1 = min(rw_f, int(math.ceil(scx + s_rx)) + 1)
                 sy0 = max(0, int(math.floor(scy - s_ry)))
@@ -2936,7 +2962,9 @@ class VoxelSceneRenderer:
                 ys = (np.arange(sy0, sy1, dtype=np.float32) - scy) / max(s_ry, 1.0)
                 r2 = xs[None, :] ** 2 + ys[:, None] ** 2
                 falloff = np.maximum(0.0, 1.0 - r2)
-                sh_a = (np.power(falloff, 1.85) * (0.44 * vis_sh) * 255.0).astype(np.uint16)
+                umbra = np.power(falloff, 2.2) * 0.42
+                penumbra = np.power(falloff, 1.05) * 0.18
+                sh_a = (np.clip((umbra + penumbra) * vis_sh, 0.0, 0.62) * 255.0).astype(np.uint16)
                 dst_a = premul_a[sy0:sy1, sx0:sx1]
                 inv_da = (255 - dst_a).astype(np.uint16)
                 add_sh = ((sh_a * inv_da + 127) // 255).astype(np.uint8)

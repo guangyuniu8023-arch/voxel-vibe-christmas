@@ -130,6 +130,7 @@ class SceneSpec:
     horizon_y: float = 0.50
     vp_x: float = 0.50
     camera_pitch_deg: float = 0.0
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
 
 
 @dataclass
@@ -314,8 +315,14 @@ def _box_iou_overlap(a: tuple[float, float, float, float], b: tuple[float, float
 def estimate_scene_perspective(
     frame_rgb: Optional[np.ndarray],
     fov_y_deg: float = 38.0,
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    depth_map: Optional[np.ndarray] = None,
+    plane_map: Optional[np.ndarray] = None,
 ) -> dict[str, float]:
     """Estimate scene optical horizon, primary vanishing point, and camera pitch angle (pure CPU CV).
+
+    Analyzes strictly inside `content_box` (ignoring blurred pillarbox/letterbox margins on
+    mixed-aspect inputs) and maps `(horizon_y, vp_x)` back to full-canvas normalized coordinates.
 
     Combines:
       1. Weighted RANSAC consensus of oblique receding architectural/road lines (`HoughLinesP`)
@@ -323,17 +330,32 @@ def estimate_scene_perspective(
       2. Sky-bottom boundary & vertical-structure-to-horizontal-plane transition fallback
          for organic, snow, indoor, or portrait images without strong straight perspective lines.
 
-    Returns dict with `horizon_y` (0.12..0.74), `vp_x` (0.15..0.85),
-    `camera_pitch_deg` (-14..+26 deg, positive = camera pitched downward), and `vp_conf` (0..1).
+    Returns dict with `horizon_y`, `vp_x`, `camera_pitch_deg` (-14..+26 deg, positive = pitched
+    downward), and `vp_conf` (0..1).
     """
-    default_out = {"horizon_y": 0.50, "vp_x": 0.50, "camera_pitch_deg": 0.0, "vp_conf": 0.0}
+    bx0, by0, bx1, by1 = content_box
+    bw = max(0.15, float(bx1) - float(bx0))
+    bh = max(0.15, float(by1) - float(by0))
+    default_out = {
+        "horizon_y": round(by0 + 0.50 * bh, 4),
+        "vp_x": round(bx0 + 0.50 * bw, 4),
+        "camera_pitch_deg": 0.0,
+        "vp_conf": 0.0,
+    }
     if frame_rgb is None or frame_rgb.size == 0:
         return default_out
 
-    h, w = frame_rgb.shape[:2]
+    full_h, full_w = frame_rgb.shape[:2]
+    cx0 = max(0, min(full_w - 4, int(round(bx0 * full_w))))
+    cy0 = max(0, min(full_h - 4, int(round(by0 * full_h))))
+    cx1 = max(cx0 + 4, min(full_w, int(round(bx1 * full_w))))
+    cy1 = max(cy0 + 4, min(full_h, int(round(by1 * full_h))))
+    crop_rgb = frame_rgb[cy0:cy1, cx0:cx1]
+
+    h, w = crop_rgb.shape[:2]
     aw = 320
     ah = max(80, int(round(aw * h / max(1, w))))
-    small = cv2.resize(frame_rgb, (aw, ah), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(crop_rgb, (aw, ah), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 55, 145)
@@ -402,8 +424,8 @@ def estimate_scene_perspective(
                 det = u1x * u2y - u1y * u2x
                 if abs(det) < 0.22:
                     continue
-                bx0, by0 = mxs[j], mys[j]
-                t1 = ((bx0 - ax0) * u2y - (by0 - ay0) * u2x) / det
+                seg_bx0, seg_by0 = mxs[j], mys[j]
+                t1 = ((seg_bx0 - ax0) * u2y - (seg_by0 - ay0) * u2x) / det
                 vx = ax0 + t1 * u1x
                 vy = ay0 + t1 * u1y
                 if vx < -0.25 * aw or vx > 1.25 * aw or vy < -0.15 * ah or vy > 0.80 * ah:
@@ -466,15 +488,51 @@ def estimate_scene_perspective(
             horizon_y = min(horizon_y, 0.65 * dn_target_h + 0.35 * horizon_y)
         _ = v_lens
 
+    # --- Cue 4: Projective 3D Depth-Plane Horizon Solver (D(y) = a*y + b -> D(y_h) = d_far) ---
+    # For any large continuous horizontal walkway/road/plaza plane, inverse depth 1/Z is strictly
+    # linear in image y, giving a direct geometric solve for the true vanishing horizon line!
+    if depth_map is not None and plane_map is not None and depth_map.size > 0 and plane_map.size > 0:
+        dm_c = depth_map[cy0:cy1, cx0:cx1]
+        pm_c = plane_map[cy0:cy1, cx0:cx1]
+        ch_d, cw_d = dm_c.shape[:2]
+        if ch_d >= 32 and cw_d >= 32:
+            step = max(1, min(ch_d, cw_d) // 160)
+            dm_s = dm_c[::step, ::step]
+            pm_s = pm_c[::step, ::step]
+            sh_s, sw_s = dm_s.shape[:2]
+            p_thr = max(0.35, float(np.percentile(pm_s, 86)))
+            p_mask = pm_s >= p_thr
+            if int(np.sum(p_mask)) >= max(80, int(0.045 * sh_s * sw_s)):
+                yy_s = np.broadcast_to(np.linspace(0.0, 1.0, sh_s, dtype=np.float32)[:, None], (sh_s, sw_s))
+                ys_p = yy_s[p_mask]
+                ds_p = dm_s[p_mask]
+                if float(np.std(ys_p)) >= 0.045:
+                    a_lin, b_lin = np.polyfit(ys_p, ds_p, 1)
+                    if a_lin > 0.30:
+                        pred_d = a_lin * ys_p + b_lin
+                        ss_res = float(np.sum((ds_p - pred_d) ** 2))
+                        ss_tot = float(np.sum((ds_p - float(np.mean(ds_p))) ** 2)) + 1e-6
+                        r2 = 1.0 - ss_res / ss_tot
+                        if r2 >= 0.72:
+                            d_far = float(np.percentile(dm_s, 3.0))
+                            h3d_local = float((d_far - b_lin) / a_lin)
+                            if 0.18 <= h3d_local <= 0.64:
+                                w_3d = float(np.clip(0.55 + 0.30 * (r2 - 0.72) / 0.28, 0.55, 0.80))
+                                horizon_y = float(np.clip(w_3d * h3d_local + (1.0 - w_3d) * horizon_y, 0.14, 0.72))
+
     tan_half = math.tan(math.radians(0.5 * fov_y_deg))
     pitch_deg = math.degrees(math.atan((0.5 - horizon_y) * 2.0 * tan_half))
     if horizon_y < 0.28 and vp_conf >= 0.35:
         pitch_deg *= 1.35
     camera_pitch_deg = float(np.clip(pitch_deg, -14.0, 26.0))
 
+    # Map local content-box horizon & vanishing point back into full-canvas normalized coordinates
+    full_horizon_y = float(np.clip(by0 + horizon_y * bh, by0 + 0.12 * bh, by0 + 0.74 * bh))
+    full_vp_x = float(np.clip(bx0 + vp_x_final * bw, bx0 + 0.15 * bw, bx0 + 0.85 * bw))
+
     return {
-        "horizon_y": round(horizon_y, 4),
-        "vp_x": round(vp_x_final, 4),
+        "horizon_y": round(full_horizon_y, 4),
+        "vp_x": round(full_vp_x, 4),
         "camera_pitch_deg": round(camera_pitch_deg, 2),
         "vp_conf": round(vp_conf, 3),
     }
@@ -485,25 +543,46 @@ def _perspective_scale(
     aspect_portrait: bool,
     horizon_y: float = 0.50,
     pitch_deg: float = 0.0,
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    canvas_ar: float = 1.3333,
+    anchor_depth: Optional[float] = None,
 ) -> float:
-    """Derive pinhole-perspective tree height scale from surface elevation `y` and scene horizon `horizon_y`.
+    """Derive bold, architecturally grand pinhole + depth-driven tree height scale.
 
-    In true projective pinhole geometry on a horizontal plane:
-      apparent_height(y) = (H_tree / H_cam) * (y - horizon_y)
-    Elevated downward-looking cameras (`pitch_deg > 0`) sit higher above the ground plane (`H_cam` larger),
-    naturally scaling objects down relative to `(y - horizon_y)` so trees look realistically proportioned.
+    Combines projective pinhole geometry on a horizontal ground plane
+    (`apparent_height ~ (H_tree / H_cam) * (y - horizon_y)`) with monocular inverse depth
+    `anchor_depth` from Depth Anything V2 (when available) so hero trees feel genuinely tall
+    and proportional to streets, walkways, archways, benches, and standing people (~0.46-0.68).
     """
-    dy = max(0.06, float(y) - float(horizon_y))
-    elev_atten = 1.0 + 0.085 * max(0.0, float(pitch_deg))
-    if aspect_portrait:
-        ratio = 0.84 / elev_atten
-        scale = float(np.clip(ratio * dy, 0.17, 0.32))
-        max_headroom = max(0.16, y - 0.10)
+    bx0, by0, bx1, by1 = content_box
+    bw = max(0.15, float(bx1) - float(bx0))
+    bh = max(0.15, float(by1) - float(by0))
+    eff_portrait = (bh / max(1e-4, bw * max(0.25, float(canvas_ar)))) > 1.02 if content_box != (0.0, 0.0, 1.0, 1.0) else aspect_portrait
+
+    dy = max(0.08 * bh, float(y) - float(horizon_y))
+    elev_atten = 1.0 + 0.040 * max(0.0, float(pitch_deg))
+    ratio = (1.76 if eff_portrait else 2.08) / elev_atten
+    p_scale = ratio * dy
+
+    if anchor_depth is not None and math.isfinite(float(anchor_depth)):
+        # Depth Anything V2 normalized inverse depth: higher = closer foreground plane
+        d_norm = float(np.clip((float(anchor_depth) - 0.14) / 0.72, 0.0, 1.0))
+        d_base_lo = 0.42 if eff_portrait else 0.44
+        d_span = 0.28 if eff_portrait else 0.30
+        d_scale = (d_base_lo + d_span * d_norm) * bh / math.sqrt(elev_atten)
+        raw_scale = 0.52 * p_scale + 0.48 * d_scale
     else:
-        ratio = 1.08 / elev_atten
-        scale = float(np.clip(ratio * dy, 0.18, 0.38))
-        max_headroom = max(0.16, y - 0.08)
-    return round(float(min(scale, max_headroom)), 4)
+        raw_scale = p_scale
+
+    if eff_portrait:
+        scale = float(np.clip(raw_scale, 0.46 * bh, 0.66 * bh))
+    else:
+        scale = float(np.clip(raw_scale, 0.48 * bh, 0.70 * bh))
+
+    # Preserve crown star headroom inside content_box and keep canopy comfortably inside box width
+    max_headroom = max(0.32 * bh, (float(y) - by0 - 0.038 * bh) / 1.04)
+    max_width_scale = max(0.36 * bh, 0.96 * bw * max(0.35, float(canvas_ar)) / 0.66)
+    return round(float(min(scale, max_headroom, max_width_scale)), 4)
 
 
 def _estimate_sky_mask(small_rgb: np.ndarray, edge_norm: np.ndarray) -> np.ndarray:
@@ -536,39 +615,70 @@ def _score_suitable_spots(
     frame_rgb: np.ndarray,
     aspect_portrait: bool,
     perspective: Optional[dict[str, float]] = None,
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    depth_map: Optional[np.ndarray] = None,
+    human_mask: Optional[np.ndarray] = None,
+    plane_map: Optional[np.ndarray] = None,
 ) -> tuple[list[tuple[float, float, float, float]], np.ndarray]:
-    """Find genuine flat horizontal planar surfaces (plaza, sidewalk, wet road, terrace, tabletop)
-    strictly below the estimated optical horizon (`y >= horizon_y + 0.09`).
+    """Find genuine flat 3D horizontal planar surfaces (plaza, walkway, patio, wet road, tabletop)
+    strictly INSIDE `content_box` and strictly BELOW the optical horizon (`y >= horizon_y + 0.08*bh`).
 
-    Enforces projective perspective geometry:
-      - Ground candidates MUST lie strictly below the scene horizon line (`y >= horizon_y + 0.09`).
-      - Apparent tree height obeys the pinhole ground-plane law `scale ~ (y - horizon_y)`.
-      - Scores horizontal plane continuity (`|∂I/∂y|`, Lab homogeneity) & rejects sky, walls, cars, faces.
+    When bundled `Depth Anything V2` (`depth_map`, `plane_map`) & `PP-HumanSeg V2` (`human_mask`)
+    are provided:
+      - Strongly prioritizes true 3D horizontal ground planes (`∂D/∂y > 0`, `|∂D/∂x| ≈ 0`, smooth ramp).
+      - Rejects placing the tree base on vertical walls, bushes, sky, or a person's shoes/body.
+      - Allows & gently rewards natural partial foreground occlusion (10-36% of tree silhouette neatly
+        behind a closer foreground person, bag, or bench!) while protecting background faces and
+        keeping >=55% of the hero tree + its crown star clearly visible.
 
     Returns `(top_distinct_candidates, edges_map)` where each candidate is `(score, x, y, scale)`.
     """
-    persp = perspective if perspective is not None else estimate_scene_perspective(frame_rgb)
-    horizon_y = float(persp.get("horizon_y", 0.50))
+    bx0, by0, bx1, by1 = content_box
+    bw = max(0.15, float(bx1) - float(bx0))
+    bh = max(0.15, float(by1) - float(by0))
+    persp = perspective if perspective is not None else estimate_scene_perspective(frame_rgb, content_box=content_box)
+    horizon_y = float(persp.get("horizon_y", by0 + 0.50 * bh))
     pitch_deg = float(persp.get("camera_pitch_deg", 0.0))
 
     if frame_rgb is None or frame_rgb.size == 0:
         edges = np.zeros((180, 320), dtype=np.uint8)
-        y_def = min(0.90, max(horizon_y + 0.16, 0.80 if aspect_portrait else 0.82))
-        y_mid = max(horizon_y + 0.12, y_def - 0.04)
-        y_low = min(0.91, y_def + 0.04)
+        y_def = min(by1 - 0.08 * bh, max(horizon_y + 0.16 * bh, by0 + (0.80 if aspect_portrait else 0.82) * bh))
+        y_mid = max(horizon_y + 0.12 * bh, y_def - 0.04 * bh)
+        y_low = min(by1 - 0.07 * bh, y_def + 0.04 * bh)
         fallback = [
-            (0.90, 0.50, y_def, _perspective_scale(y_def, aspect_portrait, horizon_y, pitch_deg)),
-            (0.86, 0.34, y_mid, _perspective_scale(y_mid, aspect_portrait, horizon_y, pitch_deg)),
-            (0.86, 0.66, y_mid, _perspective_scale(y_mid, aspect_portrait, horizon_y, pitch_deg)),
-            (0.82, 0.72, y_low, _perspective_scale(y_low, aspect_portrait, horizon_y, pitch_deg)),
+            (0.90, bx0 + 0.50 * bw, y_def, _perspective_scale(y_def, aspect_portrait, horizon_y, pitch_deg, content_box)),
+            (0.86, bx0 + 0.34 * bw, y_mid, _perspective_scale(y_mid, aspect_portrait, horizon_y, pitch_deg, content_box)),
+            (0.86, bx0 + 0.66 * bw, y_mid, _perspective_scale(y_mid, aspect_portrait, horizon_y, pitch_deg, content_box)),
+            (0.82, bx0 + 0.72 * bw, y_low, _perspective_scale(y_low, aspect_portrait, horizon_y, pitch_deg, content_box)),
         ]
         return fallback, edges
 
     h, w = frame_rgb.shape[:2]
+    aspect_ratio = float(w) / float(max(1, h))
+    eff_portrait = (bh / max(1e-4, bw * aspect_ratio)) > 1.02 if content_box != (0.0, 0.0, 1.0, 1.0) else aspect_portrait
+
     aw = 320
     ah = max(80, int(round(aw * h / max(1, w))))
     small = cv2.resize(frame_rgb, (aw, ah), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+
+    # Compact depth / human / horizontal-plane maps aligned to (aw, ah)
+    d_small = (
+        cv2.resize(depth_map.astype(np.float32), (aw, ah), interpolation=cv2.INTER_AREA)
+        if (depth_map is not None and depth_map.size > 0)
+        else None
+    )
+    h_small = (
+        cv2.resize(human_mask.astype(np.float32), (aw, ah), interpolation=cv2.INTER_AREA)
+        if (human_mask is not None and human_mask.size > 0)
+        else None
+    )
+    p_small = (
+        cv2.resize(plane_map.astype(np.float32), (aw, ah), interpolation=cv2.INTER_AREA)
+        if (plane_map is not None and plane_map.size > 0)
+        else None
+    )
+    has_3d_depth = d_small is not None and p_small is not None
 
     # 1. Directional gradients & structural edges: distinguish flat horizontal planes vs vertical walls/clutter
     edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 55, 145)
@@ -585,15 +695,22 @@ def _score_suitable_spots(
     bright_blobs = cv2.GaussianBlur((luma > 0.78).astype(np.float32), (11, 11), 0)
     row_clutter = np.mean(edge_norm, axis=1) + 0.85 * np.mean(bright_blobs, axis=1)
 
-    # Sky rejection mask (top-connected)
-    sky_mask = _estimate_sky_mask(small, edge_norm)
+    # Sky rejection mask computed strictly inside content_box
+    sbx0 = max(0, min(aw - 4, int(round(bx0 * aw))))
+    sby0 = max(0, min(ah - 4, int(round(by0 * ah))))
+    sbx1 = max(sbx0 + 4, min(aw, int(round(bx1 * aw))))
+    sby1 = max(sby0 + 4, min(ah, int(round(by1 * ah))))
+    sky_mask = np.zeros((ah, aw), dtype=np.float32)
+    sky_mask[sby0:sby1, sbx0:sbx1] = _estimate_sky_mask(
+        small[sby0:sby1, sbx0:sbx1], edge_norm[sby0:sby1, sbx0:sbx1]
+    )
 
-    # 2. Lab color space for planar homogeneity + foreground subject/face saliency
+    # 2. Lab color space for planar homogeneity + fallback subject/face saliency
     lab = cv2.cvtColor(small, cv2.COLOR_RGB2LAB).astype(np.float32)
     lab_blur = cv2.GaussianBlur(lab, (41, 41), 0)
-    lab_mean = np.mean(lab, axis=(0, 1), keepdims=True)
+    lab_mean = np.mean(lab[sby0:sby1, sbx0:sbx1], axis=(0, 1), keepdims=True)
     sal = 0.55 * np.linalg.norm(lab - lab_blur, axis=2) + 0.45 * np.linalg.norm(lab - lab_mean, axis=2)
-    sal_norm = np.clip(sal / (float(np.percentile(sal, 95)) + 1e-5), 0.0, 1.5)
+    sal_norm = np.clip(sal / (float(np.percentile(sal[sby0:sby1, sbx0:sbx1], 95)) + 1e-5), 0.0, 1.5)
 
     hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV).astype(np.float32)
     sat = hsv[:, :, 1] * (1.0 / 255.0)
@@ -603,84 +720,113 @@ def _score_suitable_spots(
     cb = ycrcb[:, :, 2]
     skin = ((cr >= 130) & (cr <= 178) & (cb >= 76) & (cb <= 134) & (gray >= 48)).astype(np.float32)
     skin_smooth = cv2.GaussianBlur(skin, (15, 15), 0)
-    faces_norm = _detect_face_regions_norm(small, gray)
+    faces_norm = _detect_face_regions_norm(small, gray) if not has_3d_depth else []
 
     hazard_map = np.clip(
         0.38 * sal_norm
         + 0.28 * edge_norm
         + 0.25 * bright_blobs
         + 0.16 * sat
-        + 1.35 * skin_smooth,
+        + (0.45 if has_3d_depth else 1.35) * skin_smooth,
         0.0,
         2.5,
     )
 
-    # Planar surface search strictly BELOW the estimated optical horizon (`y >= horizon_y + 0.09`)
-    x_lo = 0.20 if aspect_portrait else 0.18
-    x_hi = 0.80 if aspect_portrait else 0.82
-    y_lo = max(horizon_y + 0.09, 0.62 if aspect_portrait else 0.62)
-    y_hi = 0.90 if aspect_portrait else 0.91
-    if y_lo >= y_hi - 0.03:
-        y_lo = max(0.56, y_hi - 0.14)
-    x_grid = np.linspace(x_lo, x_hi, 15)
-    y_grid = np.linspace(y_lo, y_hi, 10)
+    # Planar surface search STRICTLY inside `content_box` and strictly BELOW `horizon_y`
+    x_lo = bx0 + bw * (0.17 if eff_portrait else 0.18)
+    x_hi = bx1 - bw * (0.17 if eff_portrait else 0.18)
+    y_lo = max(horizon_y + 0.09 * bh, by0 + bh * 0.60)
+    y_hi = by1 - bh * 0.095
+    if y_lo >= y_hi - 0.04 * bh:
+        y_lo = max(by0 + 0.54 * bh, y_hi - 0.16 * bh)
+    x_grid = np.linspace(x_lo, x_hi, 17)
+    y_grid = np.linspace(y_lo, y_hi, 11)
 
     raw_candidates: list[tuple[float, float, float, float]] = []
-    aspect_ratio = float(w) / float(max(1, h))
 
     for y in y_grid:
         yf = float(y)
-        sc = _perspective_scale(yf, aspect_portrait, horizon_y=horizon_y, pitch_deg=pitch_deg)
-        top_y = yf - sc * 1.06
-        if top_y < 0.05 or yf > 0.92:
+        if yf > by1 - 0.04 * bh:
             continue
 
-        half_canopy_x = float(np.clip(0.28 * sc / max(0.45, aspect_ratio), 0.06, 0.20))
+        # Horizontal planar landing strip: (x ± 0.065*bw, y .. min(by1, y + 0.055*bh))
+        py0 = max(sby0, int(round(yf * ah)))
+        py1 = min(sby1, max(py0 + 3, int(round(min(by1, yf + 0.055 * bh) * ah))))
 
-        # Horizontal planar landing strip: (x ± 0.08, y .. min(1.0, y + 0.055))
-        py0 = max(0, int(round(yf * ah)))
-        py1 = min(ah, max(py0 + 3, int(round(min(1.0, yf + 0.055) * ah))))
+        # Foot contact patch right around base (y - 0.020*bh .. y + 0.025*bh)
+        fy0 = max(sby0, int(round((yf - 0.020 * bh) * ah)))
+        fy1 = min(sby1, max(fy0 + 2, int(round((yf + 0.025 * bh) * ah))))
 
-        # Foot contact patch right around base (y - 0.02 .. y + 0.025)
-        fy0 = max(0, int(round((yf - 0.020) * ah)))
-        fy1 = min(ah, max(fy0 + 2, int(round((yf + 0.025) * ah))))
-
-        # Vertical wall/facade check just above base (y - 0.12 .. y - 0.01) & anti-floating below (y+0.02..y+0.15)
-        by0 = min(ah - 1, int(round((yf + 0.02) * ah)))
-        by1 = min(ah, int(round(min(0.98, yf + 0.15) * ah)))
-
-        # Canopy corridor indices (including crown star headroom up to y - sc*1.10)
-        cy0 = max(0, int(round(max(0.02, yf - sc * 1.10) * ah)))
-        cy1 = min(ah, max(cy0 + 4, int(round((yf - sc * 0.08) * ah))))
+        # Anti-floating scan below base
+        by_s0 = min(sby1 - 1, int(round((yf + 0.02 * bh) * ah)))
+        by_s1 = min(sby1, int(round(min(by1 - 0.01 * bh, yf + 0.15 * bh) * ah)))
 
         for x in x_grid:
             xf = float(x)
-            if xf - half_canopy_x < 0.02 or xf + half_canopy_x > 0.98:
+            strip_rx = max(0.045, 0.072 * bw)
+            px0 = max(sbx0, int(round((xf - strip_rx) * aw)))
+            px1 = min(sbx1, max(px0 + 3, int(round((xf + strip_rx) * aw))))
+
+            # Sample local anchor ground depth if Depth Anything V2 map is available
+            anchor_depth: Optional[float] = None
+            if d_small is not None:
+                d_patch_foot = d_small[fy0:py1, px0:px1]
+                if h_small is not None:
+                    h_foot_patch = h_small[fy0:py1, px0:px1]
+                    # Reject placing tree base directly onto a person's body/shoes!
+                    if float(np.mean(h_foot_patch)) > 0.20:
+                        continue
+                    valid_d = h_foot_patch < 0.25
+                    if int(np.sum(valid_d)) >= 6:
+                        anchor_depth = float(np.median(d_patch_foot[valid_d]))
+                    elif d_patch_foot.size > 0:
+                        anchor_depth = float(np.median(d_patch_foot))
+                elif d_patch_foot.size > 0:
+                    anchor_depth = float(np.median(d_patch_foot))
+                # Reject infinitely far sky/horizon slivers
+                if anchor_depth is not None and anchor_depth < 0.11:
+                    continue
+
+            sc = _perspective_scale(
+                yf,
+                aspect_portrait,
+                horizon_y=horizon_y,
+                pitch_deg=pitch_deg,
+                content_box=content_box,
+                canvas_ar=aspect_ratio,
+                anchor_depth=anchor_depth,
+            )
+            top_y = yf - sc * 1.03
+            if top_y < by0 + 0.015 * bh:
                 continue
 
-            px0 = max(0, int(round((xf - 0.08) * aw)))
-            px1 = min(aw, max(px0 + 3, int(round((xf + 0.08) * aw))))
-            cx0 = max(0, int(round((xf - half_canopy_x) * aw)))
-            cx1 = min(aw, max(cx0 + 2, int(round((xf + half_canopy_x) * aw))))
+            half_canopy_x = float(np.clip(0.30 * sc / max(0.45, aspect_ratio), 0.06 * bw, 0.36 * bw))
+            # Keep tree trunk, canopy & flanking gifts comfortably inside active content_box
+            edge_keep = 0.72 if eff_portrait else 0.86
+            if xf - half_canopy_x * edge_keep < bx0 or xf + half_canopy_x * edge_keep > bx1:
+                continue
+
+            cx0 = max(sbx0, int(round((xf - half_canopy_x) * aw)))
+            cx1 = min(sbx1, max(cx0 + 2, int(round((xf + half_canopy_x) * aw))))
+            cy0 = max(sby0, int(round(max(by0 + 0.015 * bh, yf - sc * 1.06) * ah)))
+            cy1 = min(sby1, max(cy0 + 4, int(round((yf - sc * 0.06) * ah))))
 
             # Hard sky rejection
             sky_val = float(np.mean(sky_mask[fy0:py1, px0:px1]))
-            if sky_val > 0.35:
+            if sky_val > 0.32:
                 continue
 
-            # 1. Horizontal plane continuity & Lab color homogeneity on landing strip (x±0.08, y..y+0.055)
+            # 1. Visual horizontal plane continuity & Lab homogeneity on landing strip
             strip_gy = float(np.mean(gy_norm[py0:py1, px0:px1]))
             strip_gx = float(np.mean(gx_norm[py0:py1, px0:px1]))
             strip_edges = float(np.mean(edge_norm[py0:py1, px0:px1]))
             strip_blobs = float(np.mean(bright_blobs[py0:py1, px0:px1]))
 
             lab_patch = lab[py0:py1, px0:px1]
-            # Weighted Lab std (L weighted slightly lower so gentle specular sheen on wet roads stays rewarded)
             std_l = float(np.std(lab_patch[:, :, 0])) / 38.0
             std_ab = float(np.sqrt(np.var(lab_patch[:, :, 1]) + np.var(lab_patch[:, :, 2]))) / 16.0
             lab_homog = 1.0 - min(1.0, 0.45 * std_l + 0.55 * std_ab)
 
-            # Vertical wall / building facade penalty: strong vertical edges `gx > gy` or dense Canny grid
             wall_ratio = max(0.0, strip_gx - strip_gy * 1.15)
             wall_penalty = 0.70 * min(1.0, wall_ratio * 2.2) + 0.55 * max(0.0, strip_edges - 0.30)
 
@@ -692,7 +838,25 @@ def _score_suitable_spots(
                 - wall_penalty
             )
 
-            # 2. Foot contact clarity (avoid sitting right on cars, railings, bright lights, skin)
+            # 2. True 3D Depth Horizontal Plane Score (`Depth Anything V2` surface physics!)
+            depth_plane_term = 0.0
+            if has_3d_depth and p_small is not None and d_small is not None:
+                p_foot = float(np.mean(p_small[fy0:py1, px0:px1]))
+                fwd_y1 = min(sby1, py1 + max(2, int(round(0.035 * bh * ah))))
+                p_fwd = float(np.mean(p_small[py0:fwd_y1, px0:px1]))
+                # Horizontal depth consistency across left/right of base (penalizes curbs/steps/edges)
+                d_row_slice = d_small[fy0:fy1, px0:px1]
+                d_horiz_std = float(np.std(np.mean(d_row_slice, axis=0))) if d_row_slice.size > 0 else 0.0
+                depth_plane_term = (
+                    1.15 * p_foot
+                    + 0.42 * p_fwd
+                    - 1.10 * min(1.0, d_horiz_std * 7.5)
+                )
+                if p_foot < 0.16:
+                    # Reject vertical walls, foliage bushes, railings, and mid-air surfaces
+                    depth_plane_term -= 1.05 * ((0.16 - p_foot) / 0.16)
+
+            # 3. Foot contact clarity (avoid sitting on bright lights, clutter, skin)
             foot_edges = float(np.mean(edge_norm[fy0:fy1, px0:px1]))
             foot_blobs = float(np.mean(bright_blobs[fy0:fy1, px0:px1]))
             foot_skin = float(np.mean(skin_smooth[fy0:fy1, px0:px1]))
@@ -703,54 +867,82 @@ def _score_suitable_spots(
                 - 0.95 * min(1.0, foot_skin * 3.0)
             )
 
-            # 3. Anti-floating penalty: strongly penalize landing ABOVE a dense car/headlight/horizon strip
+            # 4. Anti-floating penalty (when no 3D depth, guard against floating above street clutter)
             below_hazard = 0.0
-            if by1 > by0:
-                below_edges = float(np.max(np.mean(edge_norm[by0:by1, px0:px1], axis=1)))
-                below_blobs = float(np.max(np.mean(bright_blobs[by0:by1, px0:px1], axis=1)))
-                below_row = float(np.max(row_clutter[by0:by1]))
-                # Stronger anti-floating penalty for higher y < 0.78 (prevents floating on upper buildings!)
-                elev_weight = 1.35 if yf < 0.77 else 0.95
+            if by_s1 > by_s0 and not has_3d_depth:
+                below_edges = float(np.max(np.mean(edge_norm[by_s0:by_s1, px0:px1], axis=1)))
+                below_blobs = float(np.max(np.mean(bright_blobs[by_s0:by_s1, px0:px1], axis=1)))
+                below_row = float(np.max(row_clutter[by_s0:by_s1]))
+                elev_weight = 1.35 if yf < by0 + 0.77 * bh else 0.95
                 below_hazard = elev_weight * (
                     max(0.0, below_edges - 0.28) * 0.72
                     + below_blobs * 1.05
                     + max(0.0, below_row - 0.50) * 0.40
                 )
 
-            # 4. Canopy corridor clarity + hard face/torso keep-out
+            # 5. Canopy visibility & 3D Foreground/Background Occlusion Layering!
             canopy_hazard = float(np.mean(hazard_map[cy0:cy1, cx0:cx1]))
-            canopy_skin = float(np.max(skin_smooth[cy0:cy1, cx0:cx1]))
-            canopy_clear = 1.0 - min(1.0, canopy_hazard * 0.45)
-            skin_penalty = 0.85 * min(1.0, canopy_skin * 2.6)
-
-            # Hard face & person torso keep-out (tight pad so side background remains cleanly open!)
+            canopy_clear = 1.0 - min(1.0, canopy_hazard * (0.28 if has_3d_depth else 0.45))
+            skin_penalty = 0.0
             face_penalty = 0.0
-            if faces_norm:
-                tree_box = (xf - half_canopy_x * 1.10, max(0.0, yf - sc * 1.14), xf + half_canopy_x * 1.10, yf + 0.03)
-                for fx1, fy1n, fx2, fy2n in faces_norm:
-                    fw, fh = fx2 - fx1, fy2n - fy1n
-                    pad_x = min(0.05, 0.18 * fw)
-                    face_pad = (max(0.0, fx1 - pad_x), max(0.0, fy1n - 0.18 * fh), min(1.0, fx2 + pad_x), min(1.0, fy2n + 0.22 * fh))
-                    torso_box = (max(0.0, fx1 - pad_x), fy2n, min(1.0, fx2 + pad_x), min(1.0, fy2n + 2.2 * fh))
-                    f_ov = _box_iou_overlap(tree_box, face_pad)
-                    t_ov = _box_iou_overlap(tree_box, torso_box)
-                    foot_on_person = 1.0 if (torso_box[0] <= xf <= torso_box[2] and face_pad[1] <= yf <= torso_box[3]) else 0.0
-                    fcx = 0.5 * (fx1 + fx2)
-                    col_prox = max(0.0, 1.0 - abs(xf - fcx) / max(0.14, min(0.24, fw * 0.70)))
-                    face_penalty = max(face_penalty, 3.0 * f_ov + 1.45 * t_ov + 1.35 * foot_on_person + 0.70 * col_prox)
+            occlusion_term = 0.0
 
-            # 5. Grounding prior: favors real lower ground planes (y≈0.76-0.90) while allowing clean mid-ground surfaces
-            y_pref = 0.83 if aspect_portrait else 0.85
-            y_bonus = math.exp(-0.5 * ((yf - y_pref) / 0.105) ** 2)
-            mid_elev_pen = max(0.0, (0.75 - yf) * 1.65)
-            edge_comfort = 1.0 - 0.18 * ((abs(xf - 0.50) / max(0.24, (x_hi - x_lo) * 0.5)) ** 2.0)
+            if has_3d_depth and d_small is not None and anchor_depth is not None:
+                d_can = d_small[cy0:cy1, cx0:cx1]
+                h_can = h_small[cy0:cy1, cx0:cx1] if h_small is not None else np.zeros_like(d_can)
+                # Foreground pixels strictly closer than tree base -> will stand IN FRONT of tree!
+                fg_occ = (d_can > anchor_depth + 0.055) | ((h_can > 0.35) & (d_can >= anchor_depth - 0.015))
+                fg_occ_frac = float(np.mean(fg_occ))
+                crown_rows = max(2, int(round(fg_occ.shape[0] * 0.36)))
+                crown_occ_frac = float(np.mean(fg_occ[:crown_rows, :]))
+
+                # Background person (BEHIND tree): still avoid burying a background person's upper body/face
+                bg_human_frac = float(np.mean((h_can > 0.35) & (d_can < anchor_depth - 0.025)))
+
+                if 0.05 <= fg_occ_frac <= 0.40 and crown_occ_frac <= 0.42:
+                    # SWEET SPOT: partial foreground occlusion (person/bag/bench cleanly in front of tree!)
+                    # Peak reward around 18-26% overlap -> unmistakable 3D spatial depth!
+                    peak_w = 1.0 - abs(fg_occ_frac - 0.22) / 0.24
+                    occlusion_term += 0.34 + 0.26 * max(0.0, peak_w)
+                elif fg_occ_frac > 0.44:
+                    # Never bury more than half the tree behind a foreground blocker
+                    occlusion_term -= 3.2 * (fg_occ_frac - 0.44)
+                if crown_occ_frac > 0.44:
+                    occlusion_term -= 2.2 * (crown_occ_frac - 0.44)
+
+                occlusion_term -= 1.85 * bg_human_frac
+            else:
+                canopy_skin = float(np.max(skin_smooth[cy0:cy1, cx0:cx1]))
+                skin_penalty = 0.85 * min(1.0, canopy_skin * 2.6)
+                if faces_norm:
+                    tree_box = (xf - half_canopy_x * 1.10, max(0.0, yf - sc * 1.10), xf + half_canopy_x * 1.10, yf + 0.03)
+                    for fx1, fy1n, fx2, fy2n in faces_norm:
+                        fw, fh = fx2 - fx1, fy2n - fy1n
+                        pad_x = min(0.05, 0.18 * fw)
+                        face_pad = (max(0.0, fx1 - pad_x), max(0.0, fy1n - 0.18 * fh), min(1.0, fx2 + pad_x), min(1.0, fy2n + 0.22 * fh))
+                        torso_box = (max(0.0, fx1 - pad_x), fy2n, min(1.0, fx2 + pad_x), min(1.0, fy2n + 2.2 * fh))
+                        f_ov = _box_iou_overlap(tree_box, face_pad)
+                        t_ov = _box_iou_overlap(tree_box, torso_box)
+                        foot_on_person = 1.0 if (torso_box[0] <= xf <= torso_box[2] and face_pad[1] <= yf <= torso_box[3]) else 0.0
+                        fcx = 0.5 * (fx1 + fx2)
+                        col_prox = max(0.0, 1.0 - abs(xf - fcx) / max(0.14, min(0.24, fw * 0.70)))
+                        face_penalty = max(face_penalty, 3.0 * f_ov + 1.45 * t_ov + 1.35 * foot_on_person + 0.70 * col_prox)
+
+            # 6. Grounding prior inside content_box (favors real foreground/mid-ground horizontal floors)
+            y_pref = by0 + (0.83 if eff_portrait else 0.84) * bh
+            y_bonus = math.exp(-0.5 * ((yf - y_pref) / (0.115 * bh)) ** 2)
+            mid_elev_pen = max(0.0, ((by0 + 0.72 * bh) - yf) * (0.95 if has_3d_depth else 1.65))
+            box_cx = 0.5 * (bx0 + bx1)
+            edge_comfort = 1.0 - 0.20 * ((abs(xf - box_cx) / max(0.18 * bw, (x_hi - x_lo) * 0.5)) ** 2.0)
 
             score = (
-                0.40 * plane_score
-                + 0.26 * foot_score
-                + 0.18 * canopy_clear
-                + 0.28 * y_bonus
-                + 0.08 * edge_comfort
+                (0.26 if has_3d_depth else 0.40) * plane_score
+                + depth_plane_term
+                + 0.22 * foot_score
+                + 0.14 * canopy_clear
+                + 0.24 * y_bonus
+                + 0.10 * edge_comfort
+                + occlusion_term
                 - mid_elev_pen
                 - 1.80 * sky_val
                 - below_hazard
@@ -760,15 +952,23 @@ def _score_suitable_spots(
             raw_candidates.append((float(score), round(xf, 4), round(yf, 4), sc))
 
     if not raw_candidates:
-        y_def = 0.80 if aspect_portrait else 0.83
-        return [(0.85, 0.50, y_def, _perspective_scale(y_def, aspect_portrait))], edges
+        y_def = by0 + (0.82 if eff_portrait else 0.84) * bh
+        x_def = 0.5 * (bx0 + bx1)
+        return [
+            (
+                0.85,
+                round(x_def, 4),
+                round(y_def, 4),
+                _perspective_scale(y_def, aspect_portrait, horizon_y, pitch_deg, content_box, aspect_ratio),
+            )
+        ], edges
 
     raw_candidates.sort(key=lambda item: item[0], reverse=True)
     best_score = raw_candidates[0][0]
 
-    # Select up to 6 spatially distinct suitable planar spots (NMS distance >= 0.12)
+    # Select up to 6 spatially distinct suitable planar spots inside content_box
     distinct: list[tuple[float, float, float, float]] = []
-    min_dist = 0.13 if aspect_portrait else 0.12
+    min_dist = (0.13 if eff_portrait else 0.12) * bw
     for cand in raw_candidates:
         sc_val, cx, cy, _ = cand
         if all(math.hypot(cx - ox, (cy - oy) * 1.45) >= min_dist for _, ox, oy, _ in distinct):
@@ -776,8 +976,7 @@ def _score_suitable_spots(
         if len(distinct) >= 8:
             break
 
-    # Keep genuinely suitable planar spots within clean score margin of best (enables multi-spot variety on open plazas)
-    margin_pool = [c for c in distinct if c[0] >= best_score - 0.22][:5]
+    margin_pool = [c for c in distinct if c[0] >= best_score - 0.22][:4]
     if not margin_pool:
         margin_pool = distinct[:1]
 
@@ -790,8 +989,12 @@ def _pick_random_spot(
     aspect_portrait: bool = False,
     horizon_y: float = 0.50,
     pitch_deg: float = 0.0,
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
 ) -> tuple[float, float, float]:
     """Randomly pick one planar spot from the top suitable candidate pool (score-weighted softmax)."""
+    bx0, by0, bx1, by1 = content_box
+    bw = max(0.15, float(bx1) - float(bx0))
+    bh = max(0.15, float(by1) - float(by0))
     if len(candidates) == 1:
         _, x, y, s = candidates[0]
         return x, y, s
@@ -801,15 +1004,19 @@ def _pick_random_spot(
     probs /= np.sum(probs)
     idx = int(rng.choice(len(candidates), p=probs))
     _, x, y, s = candidates[idx]
-    x_lo = 0.20 if aspect_portrait else 0.18
-    x_hi = 0.80 if aspect_portrait else 0.82
-    y_lo = max(horizon_y + 0.09, 0.62 if aspect_portrait else 0.62)
-    y_hi = 0.90 if aspect_portrait else 0.91
-    if y_lo >= y_hi - 0.03:
-        y_lo = max(0.56, y_hi - 0.14)
-    jx = round(float(np.clip(x + rng.uniform(-0.015, 0.015), x_lo, x_hi)), 4)
-    jy = round(float(np.clip(y + rng.uniform(-0.008, 0.008), y_lo, y_hi)), 4)
-    return jx, jy, _perspective_scale(jy, aspect_portrait, horizon_y=horizon_y, pitch_deg=pitch_deg)
+    x_lo = bx0 + bw * 0.17
+    x_hi = bx1 - bw * 0.17
+    y_lo = max(horizon_y + 0.09 * bh, by0 + 0.60 * bh)
+    y_hi = by1 - 0.095 * bh
+    if y_lo >= y_hi - 0.04 * bh:
+        y_lo = max(by0 + 0.54 * bh, y_hi - 0.16 * bh)
+    jx = round(float(np.clip(x + rng.uniform(-0.012, 0.012) * bw, x_lo, x_hi)), 4)
+    jy = round(float(np.clip(y + rng.uniform(-0.006, 0.006) * bh, y_lo, y_hi)), 4)
+    # Preserve the depth-calibrated scale `s`, adjusting smoothly only for tiny vertical jitter
+    dy_orig = max(0.08 * bh, y - horizon_y)
+    dy_new = max(0.08 * bh, jy - horizon_y)
+    js = round(float(np.clip(s * (dy_new / dy_orig), 0.36 * bh, max(0.38 * bh, (jy - by0 - 0.04 * bh) / 1.04))), 4)
+    return jx, jy, js
 
 
 def _detect_or_build_neon_strips(
@@ -957,21 +1164,48 @@ def auto_place_anchors(
     aspect_portrait: bool,
     seed: Optional[int] = 42,
     multi_tree: bool = False,
+    scene_analysis: Optional[dict[str, Any]] = None,
 ) -> tuple[list[AnchorSpec], list[NeonStripSpec]]:
-    """Analyze frame suitability, randomly pick an optimal ground spot, and build hero anchor(s).
+    """Analyze frame suitability, randomly pick an optimal 3D horizontal plane spot, and build hero anchor(s).
 
-    Default (`multi_tree=False`): places exactly 1 hero tree per scene/input at a randomly chosen
-    high-suitability ground position (open floor, non-occluding canopy, perspective-derived scale).
+    Default (`multi_tree=False`): places exactly 1 heroic tree per scene/input on a real horizontal
+    ground plane inside `content_box`, sized to true perspective & depth, ready for foreground Z-occlusion.
     Opt-in (`multi_tree=True`): additionally places flanking trees at distinct suitable spots.
     """
     resolved_seed = int(seed) if seed is not None else secrets.randbelow(2**31 - 1)
     rng = np.random.default_rng(resolved_seed)
 
-    persp = estimate_scene_perspective(frame_rgb)
+    analysis = scene_analysis or {}
+    content_box = tuple(analysis.get("content_box", (0.0, 0.0, 1.0, 1.0)))
+    bx0, by0, bx1, by1 = content_box
+    bw = max(0.15, float(bx1) - float(bx0))
+    bh = max(0.15, float(by1) - float(by0))
+    depth_map = analysis.get("depth_map")
+    human_mask = analysis.get("human_mask")
+    plane_map = analysis.get("plane_map")
+
+    persp = estimate_scene_perspective(
+        frame_rgb, content_box=content_box, depth_map=depth_map, plane_map=plane_map
+    )
     horizon_y = float(persp["horizon_y"])
     pitch_deg = float(persp["camera_pitch_deg"])
-    candidates, edges = _score_suitable_spots(frame_rgb, aspect_portrait=aspect_portrait, perspective=persp)
-    hx, hy, hs = _pick_random_spot(candidates, rng, aspect_portrait=aspect_portrait, horizon_y=horizon_y, pitch_deg=pitch_deg)
+    candidates, edges = _score_suitable_spots(
+        frame_rgb,
+        aspect_portrait=aspect_portrait,
+        perspective=persp,
+        content_box=content_box,
+        depth_map=depth_map,
+        human_mask=human_mask,
+        plane_map=plane_map,
+    )
+    hx, hy, hs = _pick_random_spot(
+        candidates,
+        rng,
+        aspect_portrait=aspect_portrait,
+        horizon_y=horizon_y,
+        pitch_deg=pitch_deg,
+        content_box=content_box,
+    )
 
     def make_anchor(
         x: float,
@@ -994,11 +1228,11 @@ def auto_place_anchors(
         arch = _map_archetype_for_preset(raw_arch, preset, rng=rng, is_hero=is_hero)
         star_flag = _is_star_tree(arch) if show_star is None else (show_star and _is_star_tree(arch))
         actual_gifts = gifts if arch in CHRISTMAS_HERO_ARCHETYPES else 0
-        dy_h = max(0.08, float(y) - horizon_y)
-        persp_depth = round(float(np.clip(depth_z * (0.34 / dy_h), 0.55, 1.85)), 3)
+        dy_h = max(0.08 * bh, float(y) - horizon_y)
+        persp_depth = round(float(np.clip(depth_z * (0.34 * bh / dy_h), 0.55, 1.85)), 3)
         return AnchorSpec(
-            x=round(float(np.clip(x, 0.12, 0.88)), 4),
-            y=round(float(np.clip(y, max(0.56, horizon_y + 0.08), 0.92)), 4),
+            x=round(float(np.clip(x, bx0 + 0.10 * bw, bx1 - 0.10 * bw)), 4),
+            y=round(float(np.clip(y, max(by0 + 0.54 * bh, horizon_y + 0.08 * bh), by1 - 0.08 * bh)), 4),
             scale=round(float(scale), 4),
             archetype=arch,
             spawn_t=round(float(spawn_t), 3),
@@ -1219,6 +1453,7 @@ def build_render_config(
     probed_inputs: list[dict],
     first_frames: list[np.ndarray],
     beats_info: dict,
+    scene_analyses: Optional[list[dict[str, Any]]] = None,
 ) -> RenderConfig:
     """Build a fully validated RenderConfig with suitable-spot randomized anchors & beat alignment."""
     inputs = [str(p) for p in raw_cfg.get("inputs", [])]
@@ -1382,6 +1617,8 @@ def build_render_config(
             a.scale = round(float(np.clip(new_s, 0.14, max(0.22, min(0.75, a.y - 0.06)))), 4)
 
     if mode == "single":
+        analysis0 = scene_analyses[0] if (scene_analyses and len(scene_analyses) > 0) else {}
+        cbox0 = tuple(analysis0.get("content_box", (0.0, 0.0, 1.0, 1.0)))
         anchors, neon_strips = auto_place_anchors(
             frame_rgb=first_frames[0],
             scene_role="single",
@@ -1389,6 +1626,7 @@ def build_render_config(
             aspect_portrait=aspect_portrait,
             seed=seed,
             multi_tree=multi_tree,
+            scene_analysis=analysis0,
         )
         _apply_scale_override(anchors)
         if archetype and anchors:
@@ -1409,7 +1647,12 @@ def build_render_config(
                 a.spawn_t = round(new_spawn, 3)
                 a.grow_dur = round(new_grow, 3)
 
-        persp0 = estimate_scene_perspective(first_frames[0])
+        persp0 = estimate_scene_perspective(
+            first_frames[0],
+            content_box=cbox0,
+            depth_map=analysis0.get("depth_map"),
+            plane_map=analysis0.get("plane_map"),
+        )
         # Pure tree-only clean single scene: zero crop/pan, zero background petals/strips/comets
         sc = SceneSpec(
             index=0,
@@ -1429,6 +1672,7 @@ def build_render_config(
             horizon_y=float(persp0["horizon_y"]),
             vp_x=float(persp0["vp_x"]),
             camera_pitch_deg=float(persp0["camera_pitch_deg"]),
+            content_box=cbox0,
         )
         if scene_overrides and isinstance(scene_overrides[0], dict):
             _apply_scene_override(sc, scene_overrides[0], seed)
@@ -1514,6 +1758,8 @@ def build_render_config(
             sc_role = str(ov.get("role", role))
             sc_preset = str(ov.get("preset", preset))
 
+            analysis_i = scene_analyses[in_idx] if (scene_analyses and in_idx < len(scene_analyses)) else {}
+            cbox_i = tuple(analysis_i.get("content_box", (0.0, 0.0, 1.0, 1.0)))
             anchors, _ = auto_place_anchors(
                 frame_rgb=first_frames[in_idx],
                 scene_role=sc_role,
@@ -1521,6 +1767,7 @@ def build_render_config(
                 aspect_portrait=aspect_portrait,
                 seed=(seed + si * 101) & 0x7FFFFFFF,
                 multi_tree=multi_tree,
+                scene_analysis=analysis_i,
             )
             _apply_scale_override(anchors)
             if anchors:
@@ -1536,7 +1783,12 @@ def build_render_config(
                 a.spawn_t = round(min(0.32, active_sc * 0.08), 3)
                 a.grow_dur = round(min(2.20, max(0.85, (active_sc * 0.72 - a.spawn_t) / 1.25)), 3)
 
-            persp_i = estimate_scene_perspective(first_frames[in_idx])
+            persp_i = estimate_scene_perspective(
+                first_frames[in_idx],
+                content_box=cbox_i,
+                depth_map=analysis_i.get("depth_map"),
+                plane_map=analysis_i.get("plane_map"),
+            )
             sc = SceneSpec(
                 index=si,
                 source_path=src_path,
@@ -1556,6 +1808,7 @@ def build_render_config(
                 horizon_y=float(persp_i["horizon_y"]),
                 vp_x=float(persp_i["vp_x"]),
                 camera_pitch_deg=float(persp_i["camera_pitch_deg"]),
+                content_box=cbox_i,
             )
             if ov:
                 _apply_scene_override(sc, ov, (seed + si * 101) & 0x7FFFFFFF)
