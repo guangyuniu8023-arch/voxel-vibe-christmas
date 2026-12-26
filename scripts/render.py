@@ -635,7 +635,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--grade",
         type=float,
         default=None,
-        help="Night cinematic color grade strength in [0.0, 1.0] (default: 0.72).",
+        help="Optional night cinematic color grade strength in [0.0, 1.0] (default: 0.0 = untouched original media).",
     )
     parser.add_argument(
         "--crf",
@@ -655,14 +655,24 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Enable flanking secondary trees per scene (default: single clean hero tree per scene).",
     )
     parser.add_argument(
+        "--cold-open",
+        action="store_true",
+        help="Enable optional 0.28s 3-flash cold-open teaser in multi-input mode (default: off).",
+    )
+    parser.add_argument(
         "--no-cold-open",
         action="store_true",
-        help="Disable 0.28s 3-flash cold-open teaser in montage mode.",
+        help="Disable 0.28s 3-flash cold-open teaser (default behavior; kept for compatibility).",
+    )
+    parser.add_argument(
+        "--flashback",
+        action="store_true",
+        help="Enable optional half-beat flashback strobe in multi-input mode (default: off).",
     )
     parser.add_argument(
         "--no-flashback",
         action="store_true",
-        help="Disable half-beat flashback strobe in montage mode.",
+        help="Disable half-beat flashback strobe (default behavior; kept for compatibility).",
     )
     parser.add_argument(
         "--matrix-outro",
@@ -815,7 +825,7 @@ def _merge_raw_config(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         raw["grade_strength"] = float(_clamp(args.grade, 0.0, 1.0))
     elif "grade" in raw and "grade_strength" not in raw:
         raw["grade_strength"] = float(_clamp(float(raw["grade"]), 0.0, 1.0))
-    raw.setdefault("grade_strength", 0.72)
+    raw.setdefault("grade_strength", 0.0)
 
     if args.crf is not None:
         raw["crf"] = int(args.crf)
@@ -832,10 +842,16 @@ def _merge_raw_config(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         raw["multi_tree"] = True
     raw.setdefault("multi_tree", False)
 
-    if args.no_cold_open:
+    if args.cold_open:
+        raw["cold_open"] = True
+    elif args.no_cold_open:
         raw["cold_open"] = False
-    if args.no_flashback:
+    raw.setdefault("cold_open", False)
+    if args.flashback:
+        raw["flashback"] = True
+    elif args.no_flashback:
         raw["flashback"] = False
+    raw.setdefault("flashback", False)
     if args.matrix_outro:
         raw["matrix_outro"] = True
     elif args.no_matrix_outro:

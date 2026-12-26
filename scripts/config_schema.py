@@ -74,9 +74,9 @@ REF_FLASHBACK_CLIPS: list[tuple[float, float, int]] = [
     (14.16, 14.36, 0),
 ]
 REF_MATRIX_OUTRO_DUR = 1.80
-SINGLE_DEFAULT_DURATION = 8.0
-SINGLE_MATRIX_DEFAULT_DURATION = 10.0
-SINGLE_REFERENCE_SLICE_OFFSET = 0.0  # Start at 0.00s so single clips match original Douyin intro BGM exactly
+SINGLE_DEFAULT_DURATION = 5.0
+SINGLE_MATRIX_DEFAULT_DURATION = 6.8
+SINGLE_REFERENCE_SLICE_OFFSET = 0.0  # Start at 0.00s; trimmed & faded to natural video/photo duration
 
 
 @dataclass
@@ -185,10 +185,18 @@ def resolve_canvas_size(
     cap = max(256, int(max_size)) if max_size and max_size > 0 else 4096
 
     if spec == "auto":
-        all_portrait = bool(probed_inputs) and all(
-            int(p.get("height", 0)) > int(p.get("width", 0)) for p in probed_inputs
-        )
-        base_w, base_h = (1080, 1920) if all_portrait else (1920, 1080)
+        # Adaptive zero-crop canvas: preserve primary input's exact native aspect ratio!
+        if probed_inputs:
+            src_w = max(64, int(probed_inputs[0].get("width", 1920)))
+            src_h = max(64, int(probed_inputs[0].get("height", 1080)))
+            long_src = max(src_w, src_h)
+            if long_src < 720:
+                s_up = 960.0 / float(long_src)
+                base_w, base_h = src_w * s_up, src_h * s_up
+            else:
+                base_w, base_h = float(src_w), float(src_h)
+        else:
+            base_w, base_h = (1920.0, 1080.0)
     elif spec in ("16:9", "landscape"):
         base_w, base_h = (1920, 1080)
     elif spec in ("9:16", "portrait", "vertical"):
@@ -1025,7 +1033,7 @@ def auto_place_anchors(
             hero_hud = ["284", "348"]
         else:
             hero_hud = ["380", "200"]
-        spawn_t, grow_dur = 0.45, 2.36
+        spawn_t, grow_dur = 0.28, 2.20
     elif scene_role == "plaza":
         raw_hero = "christmas_pine"
         hero_hud = ["380", "200"]
@@ -1033,8 +1041,7 @@ def auto_place_anchors(
     elif scene_role == "bonsai":
         raw_hero = "cyan_bonsai"
         hero_hud = ["339", "254"]
-        spawn_t, grow_dur = 0.20, 1.50
-        neon_strips = _detect_or_build_neon_strips(edges, aspect_portrait=aspect_portrait, hero_x=hx, num_strips=7)
+        spawn_t, grow_dur = 0.22, 2.00
     elif scene_role == "sakura":
         raw_hero = "pink_sakura"
         hero_hud = ["340", "303"]
@@ -1052,8 +1059,8 @@ def auto_place_anchors(
         hero_hud = ["380", "200"]
         spawn_t, grow_dur = 0.45, 1.45
 
-    if scene_role == "single" and (preset == "cyber_bonsai" or raw_hero == "cyan_bonsai"):
-        neon_strips = _detect_or_build_neon_strips(edges, aspect_portrait=aspect_portrait, hero_x=hx, num_strips=6)
+    # Tree-only clean default: no wall neon strips unless explicitly supplied via scene override / config
+    _ = edges
 
     hero = make_anchor(
         x=hx,
@@ -1285,7 +1292,7 @@ def build_render_config(
     seed_raw = raw_cfg.get("seed")
     seed = int(seed_raw) if seed_raw is not None else secrets.randbelow(2**31 - 1)
 
-    grade_strength = float(np.clip(float(raw_cfg.get("grade_strength", raw_cfg.get("grade", 0.72))), 0.0, 1.0))
+    grade_strength = float(np.clip(float(raw_cfg.get("grade_strength", raw_cfg.get("grade", 0.0))), 0.0, 1.0))
     fps = int(np.clip(int(raw_cfg.get("fps", 30)), 15, 60))
 
     # Resolution
@@ -1298,23 +1305,41 @@ def build_render_config(
         width, height = resolve_canvas_size(aspect, probed_inputs, max_size=max_size)
     aspect_portrait = height > width
 
-    # Editorial flags (matrix_outro is opt-in via --matrix-outro; default False for clean sparkling hold)
-    cold_open = bool(raw_cfg.get("cold_open", mode == "montage"))
+    # Tree-only clean defaults: cold_open, flashback, matrix_outro all default OFF (opt-in via flags)
+    cold_open = bool(raw_cfg.get("cold_open", False))
     if mode == "single":
         cold_open = False
-    flashback = bool(raw_cfg.get("flashback", mode == "montage"))
+    flashback = bool(raw_cfg.get("flashback", False))
     if mode == "single":
         flashback = False
     matrix_outro = bool(raw_cfg.get("matrix_outro", False))
 
-    # Duration (single: 8.0s clean hold default, 10.0s if --matrix-outro without --duration; montage: 21.0s)
+    # Natural duration (NEVER force short inputs to stretch out to play the whole 21s track!):
+    # - 1 photo: ~5.0s (1 crisp complete bouncy tree emergence + brief sparkle hold)
+    # - 1 video: follows uploaded video's own natural duration (clamped [3.0s, 21.0s])
+    # - N inputs (2+): 1 scene per input (~4.5s per photo; natural clip dur [3.5s..7.0s] per video)
     dur_override = raw_cfg.get("duration")
-    if dur_override is not None and float(dur_override) > 0.0:
-        duration = max(3.0, float(dur_override))
-    elif mode == "single":
-        duration = SINGLE_MATRIX_DEFAULT_DURATION if matrix_outro else SINGLE_DEFAULT_DURATION
+    per_scene_durs: list[float] = []
+    if mode == "single":
+        is_vid0 = bool(probed_inputs[0].get("is_video", False))
+        src_dur0 = float(probed_inputs[0].get("duration", 0.0) or 0.0)
+        if dur_override is not None and float(dur_override) > 0.0:
+            duration = max(2.5, float(dur_override))
+        elif is_vid0 and src_dur0 >= 2.0:
+            duration = round(float(np.clip(src_dur0, 3.0, REF_DURATION_SEC)), 3)
+        else:
+            duration = SINGLE_MATRIX_DEFAULT_DURATION if matrix_outro else SINGLE_DEFAULT_DURATION
     else:
-        duration = REF_DURATION_SEC
+        for p_info in probed_inputs:
+            if bool(p_info.get("is_video", False)) and float(p_info.get("duration", 0.0) or 0.0) >= 2.0:
+                per_scene_durs.append(round(float(np.clip(float(p_info["duration"]), 3.5, 7.0)), 3))
+            else:
+                per_scene_durs.append(4.5)
+        natural_total = sum(per_scene_durs) + (REF_MATRIX_OUTRO_DUR if matrix_outro else 0.0)
+        if dur_override is not None and float(dur_override) > 0.0:
+            duration = max(3.0, float(dur_override))
+        else:
+            duration = round(natural_total, 3)
 
     matrix_outro_dur = float(raw_cfg.get("matrix_outro_dur", REF_MATRIX_OUTRO_DUR)) if matrix_outro else 0.0
     matrix_outro_dur = min(matrix_outro_dur, max(0.0, duration * 0.30))
@@ -1393,7 +1418,7 @@ def build_render_config(
                 a.grow_dur = round(new_grow, 3)
 
         persp0 = estimate_scene_perspective(first_frames[0])
-        # Single mode grows organically from ground beacon + rising golden mast + unfurling rib-cage (no sky comet)
+        # Pure tree-only clean single scene: zero crop/pan, zero background petals/strips/comets
         sc = SceneSpec(
             index=0,
             source_path=inputs[0],
@@ -1403,10 +1428,10 @@ def build_render_config(
             preset=preset,
             role="single",
             anchors=anchors,
-            neon_strips=neon_strips,
-            bouncing_ball=bool(neon_strips),
-            tilt_up_intro=not bool(probed_inputs[0].get("is_video", False)),
-            petals=_petals_for_role("single", preset, hero_archetype=anchors[0].archetype if anchors else None),
+            neon_strips=[],
+            bouncing_ball=False,
+            tilt_up_intro=False,
+            petals="none",
             grade_strength=grade_strength,
             incoming_comet=None,
             horizon_y=float(persp0["horizon_y"]),
@@ -1418,71 +1443,41 @@ def build_render_config(
         scenes.append(sc)
 
     else:
-        # 5-scene montage mode (1 hero tree per scene by default; --multi-tree enables flanking trees)
-        use_exact_ref = (
-            audio_mode in ("reference", "sfx", "original", "mix", "mute")
-            and bgm_path is None
-            and abs(duration - REF_DURATION_SEC) < 0.05
-        )
-        beat_period = 60.0 / max(60.0, bpm)
-        half_beat = 0.5 * beat_period
+        # Multi-input mode: EXACTLY 1 scene per uploaded photo/video (never duplicates inputs to pad 21s!)
+        n_scenes = len(inputs)
+        cold_end = 0.28 if cold_open else 0.0
+        usable_dur = max(1.0, duration - cold_end)
+        raw_sum = sum(per_scene_durs) if per_scene_durs else float(n_scenes) * 4.5
+        t_scale = usable_dur / max(raw_sum, 0.5)
 
-        if use_exact_ref:
-            cold_end = REF_COLD_OPEN_END if cold_open else 0.0
-            bounds = [
-                ("plaza", cold_end, 3.40),
-                ("bonsai", 3.40, 7.04),
-                ("sakura", 7.04, 10.08),
-                ("facade", 10.08, 15.80),
-                ("finale", 15.80, 21.00),
+        role_cycle = ["plaza", "bonsai", "sakura", "facade", "finale"]
+        bounds: list[tuple[str, float, float]] = []
+        t_cur = cold_end
+        for si in range(n_scenes):
+            sc_len = (per_scene_durs[si] if si < len(per_scene_durs) else 4.5) * t_scale
+            t_next = duration if si == n_scenes - 1 else round(t_cur + sc_len, 4)
+            bounds.append((role_cycle[si % len(role_cycle)], round(t_cur, 4), round(t_next, 4)))
+            t_cur = t_next
+
+        if flashback and n_scenes >= 3:
+            step = 0.20
+            fb_sc = bounds[min(n_scenes - 1, 3)]
+            fb_start = max(fb_sc[1] + 0.6, fb_sc[2] - 3 * step - 0.5)
+            flashback_clips = [
+                (round(fb_start, 4), round(fb_start + step, 4), min(2, n_scenes - 1)),
+                (round(fb_start + step, 4), round(fb_start + 2 * step, 4), min(1, n_scenes - 1)),
+                (round(fb_start + 2 * step, 4), round(fb_start + 3 * step, 4), 0),
             ]
-            if flashback:
-                flashback_clips = list(REF_FLASHBACK_CLIPS)
-        else:
-            scale_t = duration / REF_DURATION_SEC
-            cold_end = round(min(0.40, half_beat if bgm_path else REF_COLD_OPEN_END * scale_t), 4) if cold_open else 0.0
-            snap = bool(bgm_path)
-            raw_cuts = [3.40 * scale_t, 7.04 * scale_t, 10.08 * scale_t, 15.80 * scale_t]
-            if snap:
-                snapped = [_snap_time_to_beat(t, beats, max_shift=min(0.35, beat_period * 0.65)) for t in raw_cuts]
-                cuts = []
-                prev = cold_end
-                for t in snapped:
-                    c = max(prev + 1.2, min(duration - 1.5, t))
-                    cuts.append(round(c, 4))
-                    prev = c
-            else:
-                cuts = [round(t, 4) for t in raw_cuts]
 
-            bounds = [
-                ("plaza", cold_end, cuts[0]),
-                ("bonsai", cuts[0], cuts[1]),
-                ("sakura", cuts[1], cuts[2]),
-                ("facade", cuts[2], cuts[3]),
-                ("finale", cuts[3], round(duration, 4)),
-            ]
-            if flashback:
-                fb_center = cuts[2] + (cuts[3] - cuts[2]) * 0.64
-                fb_start = _snap_time_to_beat(fb_center, beats, max_shift=beat_period * 0.5) if snap else fb_center
-                step = round(min(0.28, max(0.16, half_beat)), 4)
-                fb_start = max(cuts[2] + 0.8, min(cuts[3] - 3 * step - 0.55, fb_start))
-                flashback_clips = [
-                    (round(fb_start, 4), round(fb_start + step, 4), 2),
-                    (round(fb_start + step, 4), round(fb_start + 2 * step, 4), 1),
-                    (round(fb_start + 2 * step, 4), round(fb_start + 3 * step, 4), 0),
-                ]
-
-        idx_map = _map_inputs_to_montage_indices(len(inputs))
         for si, (role, t0, t1) in enumerate(bounds):
             ov = scene_overrides[si] if (si < len(scene_overrides) and isinstance(scene_overrides[si], dict)) else {}
-            in_idx = int(ov.get("input_index", idx_map[si]))
-            in_idx = max(0, min(len(inputs) - 1, in_idx))
+            in_idx = max(0, min(len(inputs) - 1, int(ov.get("input_index", si))))
             src_path = str(ov.get("source_path") or ov.get("source") or inputs[in_idx])
             is_vid = bool(probed_inputs[in_idx].get("is_video", False))
             sc_role = str(ov.get("role", role))
             sc_preset = str(ov.get("preset", preset))
 
-            anchors, neon_strips = auto_place_anchors(
+            anchors, _ = auto_place_anchors(
                 frame_rgb=first_frames[in_idx],
                 scene_role=sc_role,
                 preset=sc_preset,
@@ -1496,43 +1491,13 @@ def build_render_config(
                 anchors[0].show_star = _is_star_tree(archetype)
                 anchors[0].gifts = 3 if archetype in CHRISTMAS_HERO_ARCHETYPES else 0
 
-            sc_dur = max(0.8, t1 - t0)
-            ref_sc_dur = REF_SCENE_BOUNDS[si][2] - REF_SCENE_BOUNDS[si][1]
-            if sc_role == "finale" and matrix_outro:
-                active_sc = max(1.2, sc_dur - matrix_outro_dur)
-                ref_active_sc = max(1.2, ref_sc_dur - REF_MATRIX_OUTRO_DUR)
-                t_ratio = active_sc / ref_active_sc
-            else:
-                t_ratio = sc_dur / max(1.0, ref_sc_dur)
-            if abs(t_ratio - 1.0) > 0.12:
-                for a in anchors:
-                    a.spawn_t = round(a.spawn_t * t_ratio, 3)
-                    a.grow_dur = round(max(0.55, a.grow_dur * min(1.2, t_ratio)), 3)
+            sc_dur = max(1.0, t1 - t0)
+            active_sc = max(1.0, sc_dur - (matrix_outro_dur if (si == n_scenes - 1 and matrix_outro) else 0.0))
+            for a in anchors:
+                a.spawn_t = round(min(0.32, active_sc * 0.08), 3)
+                a.grow_dur = round(min(2.20, max(0.85, (active_sc * 0.72 - a.spawn_t) / 1.25)), 3)
 
-            outgoing_comet = None
-            incoming_comet = None
-            if sc_role == "facade" and anchors:
-                hero = anchors[0]
-                outgoing_comet = {
-                    "start_offset_from_end": 0.40,
-                    "duration": 0.40,
-                    "p0": (hero.x, round(max(0.08, hero.y - hero.scale * 0.88), 4)),
-                    "p1": (0.95, 0.14),
-                    "arc_h": 0.14,
-                    "color": (1.0, 0.92, 0.58),
-                }
-            elif sc_role == "finale" and anchors:
-                hero = anchors[0]
-                incoming_comet = {
-                    "start_local": 0.0,
-                    "duration": 0.48,
-                    "p0": (0.05, 0.16),
-                    "p1": (hero.x, round(max(0.14, hero.y - hero.scale * 0.62), 4)),
-                    "arc_h": 0.14,
-                    "color": (1.0, 0.92, 0.58),
-                }
-
-            persp_i = estimate_scene_perspective(src_frame)
+            persp_i = estimate_scene_perspective(first_frames[in_idx])
             sc = SceneSpec(
                 index=si,
                 source_path=src_path,
@@ -1542,13 +1507,13 @@ def build_render_config(
                 preset=sc_preset,
                 role=sc_role,
                 anchors=anchors,
-                neon_strips=neon_strips,
-                bouncing_ball=(sc_role == "bonsai" and bool(neon_strips)),
-                tilt_up_intro=(sc_role == "plaza" and not is_vid),
-                petals=_petals_for_role(sc_role, sc_preset),
+                neon_strips=[],
+                bouncing_ball=False,
+                tilt_up_intro=False,
+                petals="none",
                 grade_strength=grade_strength,
-                outgoing_comet=outgoing_comet,
-                incoming_comet=incoming_comet,
+                outgoing_comet=None,
+                incoming_comet=None,
                 horizon_y=float(persp_i["horizon_y"]),
                 vp_x=float(persp_i["vp_x"]),
                 camera_pitch_deg=float(persp_i["camera_pitch_deg"]),

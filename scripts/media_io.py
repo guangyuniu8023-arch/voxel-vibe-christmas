@@ -167,16 +167,34 @@ def probe_media(path: str, ffmpeg: str) -> dict:
 
 
 def load_image_rgb(path: str, target_w: int, target_h: int) -> np.ndarray:
-    """Load an image Unicode-safely with EXIF transpose and cover-fit center crop -> (H, W, 3) uint8 RGB."""
+    """Load an image Unicode-safely with EXIF transpose and ZERO-CROP aspect-preserving fit -> (H, W, 3) uint8 RGB."""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Image not found: {p}")
 
+    tw, th = int(target_w), int(target_h)
     with Image.open(p) as im:
         im = ImageOps.exif_transpose(im).convert("RGB")
+        sw, sh = im.size
         lanczos = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-        fitted = ImageOps.fit(im, (int(target_w), int(target_h)), method=lanczos, centering=(0.5, 0.5))
-        return np.ascontiguousarray(np.asarray(fitted, dtype=np.uint8))
+        src_ar = sw / float(max(1, sh))
+        dst_ar = tw / float(max(1, th))
+        # Direct exact resize when aspect ratios match (always true under default --aspect auto!)
+        if abs(src_ar - dst_ar) <= 0.025:
+            resized = im if (sw == tw and sh == th) else im.resize((tw, th), resample=lanczos)
+            return np.ascontiguousarray(np.asarray(resized, dtype=np.uint8))
+        # Otherwise ZERO-CROP contain fit onto soft blurred backdrop (never chops user's media!)
+        scale = min(tw / float(max(1, sw)), th / float(max(1, sh)))
+        nw = max(2, int(round(sw * scale)))
+        nh = max(2, int(round(sh * scale)))
+        fg = np.asarray(im.resize((nw, nh), resample=lanczos), dtype=np.uint8)
+        bg_small = np.asarray(im.resize((max(16, tw // 12), max(16, th // 12)), resample=lanczos), dtype=np.uint8)
+        bg = cv2.GaussianBlur(cv2.resize(bg_small, (tw, th), interpolation=cv2.INTER_LINEAR), (0, 0), sigmaX=24.0)
+        bg = (bg.astype(np.float32) * 0.42).astype(np.uint8)
+        ox = (tw - nw) // 2
+        oy = (th - nh) // 2
+        bg[oy : oy + nh, ox : ox + nw] = fg
+        return np.ascontiguousarray(bg)
 
 
 def extract_video_frames(
@@ -188,16 +206,17 @@ def extract_video_frames(
     num_frames: int,
     start_sec: float = 0.0,
 ) -> list[np.ndarray]:
-    """Extract cover-fit RGB frames from a video clip via FFmpeg pipe; ping-pong smoothly if shorter."""
+    """Extract zero-crop aspect-preserving RGB frames from a video clip via FFmpeg pipe."""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Video not found: {p}")
     target_w, target_h = int(target_w), int(target_h)
     num_frames = max(1, int(num_frames))
 
+    # Zero-crop contain scale + pad (exact 1:1 no-pad when video aspect matches canvas under --aspect auto)
     vf = (
-        f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
-        f"crop={target_w}:{target_h},fps={int(fps)}"
+        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=black,fps={int(fps)}"
     )
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
     if start_sec > 0.001:
@@ -496,13 +515,17 @@ def synthesize_photo_clip(
     fps: int,
     tilt_up_intro: bool = False,
     seed: int = 0,
+    camera_drift: bool = False,
 ) -> tuple[list[np.ndarray], list[tuple[float, float, float]]]:
-    """Synthesize silky handheld night-camera drift + optional 0.7s tilt-up reveal from a still photo.
+    """Build frame sequence for a still photo.
 
-    Returns `(frames_rgb, camera_offsets)` where `camera_offsets[i] = (dx_norm, dy_norm, scale_ratio)`
-    matches the exact pixel motion of the synthesized frames relative to the settled composition.
+    Default (`tilt_up_intro=False`, `camera_drift=False`): keeps the **100% uncropped original photo**
+    with zero zoom/pan distortion (`offset=(0.0, 0.0, 1.0)`), saving CPU and preserving every pixel.
+    When `tilt_up_intro=True` or `camera_drift=True`, synthesizes subtle handheld sway/tilt-up.
     """
     num_frames = max(1, int(num_frames))
+    if not tilt_up_intro and not camera_drift:
+        return [img_rgb] * num_frames, [(0.0, 0.0, 1.0)] * num_frames
     h, w = img_rgb.shape[:2]
     rng = np.random.default_rng(seed + 1337)
 
