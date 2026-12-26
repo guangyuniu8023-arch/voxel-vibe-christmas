@@ -13,7 +13,7 @@
   - **照片输入**：自动生成逼真的手持微漂移、柔和推镜与开场低机位仰拍揭示（Scene 1 Tilt-Up），让静图也拥有真实街拍实景质感。
 - **默认单主树 + 场景透视求解与真实平面随机落位**：
   - 自动基于纯 CPU 斜线灭点共识与建筑竖线 3 点透视收敛解算画面地平线 `horizon_y`、主灭点 `vp_x` 与相机俯仰角 `camera_pitch_deg`，强制落点位于地平线下方真实水平平面（广场地砖、人行道、雪地、桌面、露台或湿润路面，避开天空、竖墙与人脸/前景主体），严格按小孔透视规律 `scale ∝ (y - horizon_y)` 匹配真实比例，并同步驱动 3D 虚拟相机俯仰角、3D 投影地面波纹环、近地接触阴影与湿地面倒影压扁比例。
-  - 默认 `festive_full` 在全部 6 种主树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree` / `pink_sakura` / `cyan_bonsai` / `autumn_ginkgo`）中随机抽取 1 棵（传 `--preset christmas_pure` 仅随机 3 款圣诞树），并在 stdout JSON 输出 `seed`、`perspective` 与 `(archetype, x, y, scale)` 便于锁定复现。如需多树群组可传入 `--multi-tree` 或 JSON `anchors`。
+  - 默认**优先圣诞树且每个素材互不重样**：1~3 个素材优先从 3 款圣诞树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree`）中随机不重复抽取，第 4~8 个素材再依次补齐不重样的 `pink_sakura` / `cyan_bonsai` / `autumn_ginkgo` / `mini_pine` / `frosted_magnolia`，并在 stdout JSON 输出 `seed`、`perspective` 与 `(archetype, x, y, scale)` 便于锁定复现。如需全圣诞树可传 `--preset christmas_pure`，如需多树群组可传 `--multi-tree`。
 - **零裁剪自适应画幅 & 纯树相关动效**：
   - **绝不裁剪上传素材**：`--aspect auto` 默认严格按原图/原视频原始比例自适应（静图不做伪放大裁剪/伪摇镜，也不强行套暗夜滤镜，100% 保留原片构图与色彩）。
   - **纯树动效默认零干扰**：默认只保留与树直接相关的 1:1 弹性生长动效、近地接触阴影与湿反射；全屏飘雪/花瓣、墙面霓虹条、天空流星、开场三闪、半拍闪回与代码雨均默认关闭（需要时再通过对应开关开启）。

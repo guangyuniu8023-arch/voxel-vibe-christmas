@@ -1021,18 +1021,10 @@ def auto_place_anchors(
     neon_strips: list[NeonStripSpec] = []
 
     if scene_role == "single":
-        # Default festive_full randomly draws from all 6 hero archetypes (Christmas trees + Sakura + Cyan Bonsai + Ginkgo);
-        # christmas_pure restricts the random pool to the 3 Christmas tree archetypes.
-        pool = CHRISTMAS_HERO_ARCHETYPES if preset == "christmas_pure" else ALL_HERO_ARCHETYPES
-        raw_hero = str(rng.choice(pool))
-        if raw_hero == "pink_sakura":
-            hero_hud = ["340", "303"]
-        elif raw_hero == "cyan_bonsai":
-            hero_hud = ["339", "254"]
-        elif raw_hero == "autumn_ginkgo":
-            hero_hud = ["284", "348"]
-        else:
-            hero_hud = ["380", "200"]
+        # Christmas-tree-first priority: single input randomly picks 1 of the 3 hero Christmas trees
+        # (non-Christmas presets like sakura_night / cyber_bonsai still map via _map_archetype_for_preset).
+        raw_hero = str(rng.choice(CHRISTMAS_HERO_ARCHETYPES))
+        hero_hud = ["380", "200"]
         spawn_t, grow_dur = 0.28, 2.20
     elif scene_role == "plaza":
         raw_hero = "christmas_pine"
@@ -1444,19 +1436,64 @@ def build_render_config(
 
     else:
         # Multi-input mode: EXACTLY 1 scene per uploaded photo/video (never duplicates inputs to pad 21s!)
+        # Christmas-tree-first, zero-duplicate archetype sequence across all inputs:
+        #   - 1~3 inputs: distinct Christmas trees (christmas_pine / red_ribbon_tree / champagne_tree)
+        #   - 4~8 inputs: all 3 Christmas trees first, then distinct non-repeating botanicals (pink_sakura, cyan_bonsai, ...)
         n_scenes = len(inputs)
         cold_end = 0.28 if cold_open else 0.0
         usable_dur = max(1.0, duration - cold_end)
         raw_sum = sum(per_scene_durs) if per_scene_durs else float(n_scenes) * 4.5
         t_scale = usable_dur / max(raw_sum, 0.5)
 
-        role_cycle = ["plaza", "bonsai", "sakura", "facade", "finale"]
+        seq_rng = np.random.default_rng((seed ^ 0x5A3C91) & 0x7FFFFFFF)
+        xmas_order = list(CHRISTMAS_HERO_ARCHETYPES)
+        seq_rng.shuffle(xmas_order)
+        extra_order = ["pink_sakura", "cyan_bonsai", "autumn_ginkgo", "mini_pine", "frosted_magnolia"]
+        seq_rng.shuffle(extra_order)
+        if preset == "christmas_pure":
+            base_unique = xmas_order + ["mini_pine"]
+        elif preset == "sakura_night":
+            base_unique = ["pink_sakura", "frosted_magnolia"] + xmas_order + ["autumn_ginkgo"]
+        elif preset == "cyber_bonsai":
+            base_unique = ["cyan_bonsai"] + xmas_order + ["pink_sakura", "autumn_ginkgo"]
+        else:
+            base_unique = xmas_order + extra_order
+
+        if archetype:
+            base_unique = [archetype] + [a for a in base_unique if a != archetype]
+
+        scene_archetypes: list[str] = []
+        while len(scene_archetypes) < n_scenes:
+            batch = list(base_unique)
+            if scene_archetypes and batch[0] == scene_archetypes[-1] and len(batch) > 1:
+                batch.append(batch.pop(0))
+            scene_archetypes.extend(batch)
+        scene_archetypes = scene_archetypes[:n_scenes]
+
+        arch_to_role = {
+            "christmas_pine": "plaza",
+            "cyan_bonsai": "bonsai",
+            "pink_sakura": "sakura",
+            "champagne_tree": "facade",
+            "red_ribbon_tree": "finale",
+        }
+        arch_to_hud = {
+            "christmas_pine": ["380", "200"],
+            "red_ribbon_tree": ["512", "408"],
+            "champagne_tree": ["348", "452", "269"],
+            "cyan_bonsai": ["339", "254"],
+            "pink_sakura": ["340", "303"],
+            "autumn_ginkgo": ["284", "348"],
+            "frosted_magnolia": ["216", "340"],
+            "mini_pine": ["142", "286"],
+        }
+
         bounds: list[tuple[str, float, float]] = []
         t_cur = cold_end
         for si in range(n_scenes):
             sc_len = (per_scene_durs[si] if si < len(per_scene_durs) else 4.5) * t_scale
             t_next = duration if si == n_scenes - 1 else round(t_cur + sc_len, 4)
-            bounds.append((role_cycle[si % len(role_cycle)], round(t_cur, 4), round(t_next, 4)))
+            bounds.append((arch_to_role.get(scene_archetypes[si], "single"), round(t_cur, 4), round(t_next, 4)))
             t_cur = t_next
 
         if flashback and n_scenes >= 3:
@@ -1486,10 +1523,12 @@ def build_render_config(
                 multi_tree=multi_tree,
             )
             _apply_scale_override(anchors)
-            if archetype and si == 0 and anchors:
-                anchors[0].archetype = archetype
-                anchors[0].show_star = _is_star_tree(archetype)
-                anchors[0].gifts = 3 if archetype in CHRISTMAS_HERO_ARCHETYPES else 0
+            if anchors:
+                chosen_arch = scene_archetypes[si]
+                anchors[0].archetype = chosen_arch
+                anchors[0].show_star = _is_star_tree(chosen_arch)
+                anchors[0].gifts = 3 if chosen_arch in CHRISTMAS_HERO_ARCHETYPES else 0
+                anchors[0].hud_ids = list(arch_to_hud.get(chosen_arch, ["380", "200"]))
 
             sc_dur = max(1.0, t1 - t0)
             active_sc = max(1.0, sc_dur - (matrix_outro_dur if (si == n_scenes - 1 and matrix_outro) else 0.0))

@@ -40,7 +40,7 @@ license: MIT
    - **1 个素材**默认进入 `single`（单图默认 `5.0s`，单视频自动跟随原时长 `3.0–21.0s`，仅叠加与树相关的 1:1 弹性生长动效，音乐按时长自然淡出）；**2~N 个素材**严格 **1 个输入 = 1 幕**（每张照片 `4.5s`，每段视频跟原长），不强行重复凑满 21s。
    - 画幅 `--aspect auto` 默认严格保留原始图片/视频的宽高比（**零裁剪**、静图无伪放大摇镜、无默认暗夜滤镜）；也可显式指定 `16:9`、`9:16`、`1.89:1`、`3:4`、`1:1`、`original`。
 2. **开箱即用智能随机选位 / 宿主 Agent 可选精控**：
-   - **默认零配置即出大片**：每张照片或视频自动检测开阔平面与主体避让区，在多个高分合适位置中**随机挑选 1 处**生长 1 棵 3D 主树（默认 `festive_full` 随机涵盖经典松绿/红金丝带/香槟金圣诞树、粉樱花、青色盆景、金银杏共 6 种主树；若只想要圣诞树可传 `--preset christmas_pure`；反复重跑会随机换落位与树种，并输出 `seed`/`archetype`/`x`/`y`/`scale` 便于锁定复现）。
+   - **默认零配置即出大片（优先圣诞树，多素材互不重样）**：每张照片或视频自动检测开阔平面与主体避让区，在多个高分合适位置中**随机挑选 1 处**生长 1 棵 3D 主树——1~3 个素材优先随机分配互不重复的 3 款圣诞树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree`），第 4~8 个素材再依次补齐互不重样的粉樱花、青色盆景、金银杏等变体，并在 stdout JSON 输出 `seed`/`archetype`/`x`/`y`/`scale` 便于复现。
    - 若用户明确指定要放在某个具体地砖、台阶转角或门廊，宿主 Agent 可先查看图片/视频首帧，再通过 `--config-file`（Windows PowerShell 下最稳）或 `--config-json` 传入精确 `anchors`；若想开启多棵陪衬树群组可加 `--multi-tree`。
 3. **单命令本地离线渲染（100% 纯 CPU 无 GPU 沙箱就绪）**：
    - **纯 CPU 无 GPU / 无 OpenGL 端内沙箱直接可用**：仅依赖 `numpy`、`Pillow`、`opencv-python-headless`、`scipy`、`imageio-ffmpeg`（无需安装 `moderngl`，无需 GPU / OpenGL 上下文，无 GPU 时自动走极速纯 CPU 矢量化 3D 渲染管线；也可显式传 `--no-gpu` 强制纯 CPU）。若运行环境具备 GPU 且安装了可选 `moderngl`，会自动启用 OpenGL 加速。
@@ -141,7 +141,7 @@ license: MIT
 | `--fps` | `fps` | `30` | 输出帧率（推荐 `30`，支持 `25`、`30`、`60`） |
 | `--duration` | `duration` | 自适应 | 可选总时长覆盖（秒）；不填则单图=`5.0s`、单视频=跟随原视频时长（`3.0–21.0s`）、多素材=各幕自然求和 |
 | `--preset` | `preset` | `festive_full` | 视觉预设：`festive_full`（原片全套）、`christmas_pure`（纯圣诞树群）、`sakura_night`（夜樱盛典）、`cyber_bonsai`（赛博青盆景） |
-| `--archetype` | `archetype` | 自动随机 | `single` 模式主树原型覆盖（`festive_full` 默认随机抽取全部 6 种主树：`christmas_pine` / `red_ribbon_tree` / `champagne_tree` / `pink_sakura` / `cyan_bonsai` / `autumn_ginkgo`；`christmas_pure` 仅随机 3 款圣诞树；也可显式指定 8 种 `SUPPORTED_ARCHETYPES` 之一） |
+| `--archetype` | `archetype` | 优先圣诞树随机 | 主树原型覆盖（默认优先随机抽取 3 款圣诞树 `christmas_pine` / `red_ribbon_tree` / `champagne_tree`，多素材保证互不重样，第 4+ 素材依次补齐粉樱/青盆景/银杏等；也可显式指定 8 种 `SUPPORTED_ARCHETYPES` 之一） |
 | `--scale` | `scale` | 自动透视（`0.18–0.38`） | 可选树高比例覆盖/缩放倍率（默认按地平线小孔透视自动给真实 AR 尺寸） |
 | `--multi-tree` | `multi_tree` | 关闭（单主树） | 开启每场景多棵陪衬树群组（默认关闭，每个画面只干净加载 1 棵主树） |
 | `--audio` | `audio_mode` | `reference` | `reference`（从 `0.00s` 起播并按视频自然时长平滑淡出）、`bgm`、`sfx`、`original`、`mix`、`mute` |
