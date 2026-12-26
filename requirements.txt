@@ -1,0 +1,7 @@
+numpy>=1.24
+Pillow>=10.0
+opencv-python-headless>=4.8
+scipy>=1.11
+imageio-ffmpeg>=0.4.9
+# Optional GPU acceleration (not required; runs 100% on pure CPU without GPU/OpenGL):
+# moderngl>=5.8

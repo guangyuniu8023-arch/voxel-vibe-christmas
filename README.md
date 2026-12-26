@@ -1,0 +1,65 @@
+# voxel-vibe-christmas
+
+将抖音爆款**「万物皆可 Vibe｜圣诞氛围拉满」**（参考视频 `7722839311258832137`）的 3D 体素圣诞树 / 樱花 / 青色盆景实景 AR 生长特效、金色 3D CAD 追踪框、地面湿反射、节拍闪回剪辑与黑客帝国绿码 ASCII 溶解尾声，**纯用本地代码（100% 纯 CPU 无 GPU / 无 OpenGL 沙箱开箱即用、零生图模型、零生视频模型、100% 离线）**应用到任意用户上传的 **1~5+ 张照片或视频**上，直出高清 H.264 MP4 与 3×3 质检接触表的 Agent Skill。
+
+## 核心视觉与动效特性
+
+- **100% 纯 CPU 沙箱就绪的 3D 微立方体素引擎（可选 GPU ModernGL 自动加速）**：
+  - 零 GPU / 零 OpenGL 依赖：在无显卡容器/Agent 沙箱中仅凭 `numpy + Pillow + opencv-python-headless + scipy + imageio-ffmpeg` 即可极速完成全部 3D 体素渲染、湿地面倒影、Bloom 辉光与 Matrix 代码雨（亦可传 `--no-gpu` 显式强制纯 CPU）；当环境存在可用 GPU 与可选 `moderngl` 时自动启用 OpenGL 加速。
+  - 内置 8 种精细雕塑的 3D 体素原型：`christmas_pine`（经典红金彩球圣诞树 + 3D 蝴蝶结礼盒）、`red_ribbon_tree`（红金双螺旋丝带压轴大树）、`champagne_tree`（香槟金雾凇圣诞树）、`cyan_bonsai`（荧光青霓虹盆景）、`pink_sakura`（垂枝霓虹粉樱花）、`autumn_ginkgo`（暖金银杏）、`frosted_magnolia`（银白霜花灌木）、`mini_pine`（陪衬迷你雪松）。
+  - **1:1 复刻「弹弹的」欠阻尼弹簧生长编舞**：暖金地面信标 → 弹性过冲升起的金色灯柱与动态拉升 1px 金色 3D HUD 盒 → 6 层上翘飞檐肋骨自下而上弹性爆开与螺旋星尘涡旋 → 暖香槟金渐变为本色的精致微立方体素弹跳涌现 + Squash & Stretch 挤压拉伸 3D 蝴蝶结礼盒 → 螺旋灯串缠绕、HUD 柔和退场 → 高潮 5 角星标大幅弹性弹射点亮，并实时同步至湿地面倒影与彩色环境漫反射光斑。
+- **视频锚点平面动态单应性跟踪 & 静图电影感运镜双引擎**：
+  - **视频输入**：基于树底座所在真实平面执行前后向稀疏光流（Forward-Backward LK）+ `RANSAC` 平面单应性矩阵（Homography）动态跟踪，逐帧投影真实锚点与局部透视尺度，手持推拉摇移、旋转或走动时树体与倒影始终牢牢锁在原平面上不滑动。
+  - **照片输入**：自动生成逼真的手持微漂移、柔和推镜与开场低机位仰拍揭示（Scene 1 Tilt-Up），让静图也拥有真实街拍实景质感。
+- **默认单主树 + 场景透视求解与真实平面随机落位**：
+  - 自动基于纯 CPU 斜线灭点共识与建筑竖线 3 点透视收敛解算画面地平线 `horizon_y`、主灭点 `vp_x` 与相机俯仰角 `camera_pitch_deg`，强制落点位于地平线下方真实水平平面（广场地砖、人行道、雪地、桌面、露台或湿润路面，避开天空、竖墙与人脸/前景主体），严格按小孔透视规律 `scale ∝ (y - horizon_y)` 匹配真实比例，并同步驱动 3D 虚拟相机俯仰角、3D 投影地面波纹环、近地接触阴影与湿地面倒影压扁比例。
+  - 默认 `festive_full` 在全部 6 种主树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree` / `pink_sakura` / `cyan_bonsai` / `autumn_ginkgo`）中随机抽取 1 棵（传 `--preset christmas_pure` 仅随机 3 款圣诞树），并在 stdout JSON 输出 `seed`、`perspective` 与 `(archetype, x, y, scale)` 便于锁定复现。如需多树群组可传入 `--multi-tree` 或 JSON `anchors`。
+- **原片级节拍剪辑与粒子转场**：
+  - **多素材 21 秒 5 场景蒙太奇（`montage`）**：开场 0.28s 三连预告快闪（Cold Open）→ 5 场景依次在各自适合点位长出主树（场景 1 广场圣诞树 → 场景 2 青色盆景 + 踩点金青霓虹灯带与弹跳彩球 → 场景 3 垂枝粉樱 → 场景 4 香槟圣诞树 + 半拍 0.20s 极速闪回频闪 `13.76–14.36s` → **跨切流星匹配转场**直击场景 5 红金丝带大树压轴绽放）。
+  - **单素材 8 秒弹性生长秀（`single`）**：1 张照片或 1 段视频即可完整展现从地面信标、弹性金柱、伞骨弹开、微立方体素与 Q 弹礼盒到高潮星标弹射的 1:1 动效，并在璀璨实景圣诞树上优雅定格收尾。
+- **可选黑客帝国绿码 ASCII 溶解尾声（`--matrix-outro`，默认关闭）**：默认让画面干净收尾在实景闪耀的 3D 圣诞树上；传入 `--matrix-outro` 即可在最后 1.8s 激活荧光绿等宽 ASCII/Hex 代码雨瀑布溶解与孤星渐暗彩蛋。
+- **多模式音频与自定义 BGM 自动卡点**：内置原片 21s 无损提取 AAC 原声（`147.7 BPM` 精准节拍表）、支持传入任意 `--bgm` 自动 FFT 频谱通量检测 BPM 与鼓点并吸附切镜、内置纯 NumPy 程序化魔法铃音/流星/体素弹出/代码雨音效（`--audio sfx`）及原声混音。
+
+## 目录结构
+
+- [`SKILL.md`](./SKILL.md) — Agent 完整工作流、锚点精控指南、CLI / JSON 参数规范与质检标准
+- [`scripts/render.py`](./scripts/render.py) — 主 CLI 渲染编排器（Cold-Open / 场景调度 / 跨切流星 / 闪回频闪 / Matrix Outro / 3×3 QA）
+- [`scripts/voxel_archetypes.py`](./scripts/voxel_archetypes.py) — 8 种 3D 微立方体素树、礼盒、飞檐肋骨骨架与 3D HUD 盒程序化生成器
+- [`scripts/gpu_renderer.py`](./scripts/gpu_renderer.py) — 3D 微立方体素、镜像湿倒影、霓虹灯带与彗星渲染引擎（纯 CPU 矢量化路径免 GPU/OpenGL 开箱即用；环境支持时自动启用 ModernGL 加速）
+- [`scripts/matrix_outro.py`](./scripts/matrix_outro.py) — 矢量化等宽霓虹绿 ASCII 代码雨与孤星溶解渲染器
+- [`scripts/config_schema.py`](./scripts/config_schema.py) — 配置数据模型、画幅自适应与基于视觉边缘/地面的智能锚点摆放
+- [`scripts/media_io.py`](./scripts/media_io.py) — 跨平台 FFmpeg 查找/解码/封装、光流镜头追踪、夜景调色与多尺度 Bloom 辉光
+- [`scripts/audio_engine.py`](./scripts/audio_engine.py) — 原片节拍表、自定义音乐 BPM 检测与程序化圣诞/魔法/Matrix 音效合成
+- [`assets/reference.m4a`](./assets/reference.m4a) & [`assets/reference_beats.json`](./assets/reference_beats.json) — 21.00s 原声配乐与 147.7 BPM 精确节拍切镜表
+- [`assets/fonts/`](./assets/fonts/) — `JetBrainsMono-Bold.ttf`、`SpaceGrotesk-Bold.ttf`（OFL）
+- [`requirements.txt`](./requirements.txt) — Python 依赖列表
+
+## 快速运行
+
+```bash
+pip install -r requirements.txt
+
+# 1. 多素材 21 秒原片同款 5 场景蒙太奇（支持照片与视频混排）
+python scripts/render.py \
+  --inputs "night_plaza.jpg" "stairs.jpg" "park_path.jpg" "facade.jpg" "street_clip.mp4" \
+  --out "out/voxel_montage"
+
+# 2. 单张照片 9:16 竖屏 8 秒弹性生长秀（随机寻位 + 随机圣诞树变体 + 纯程序化音效）
+python scripts/render.py \
+  --input "night_street.jpg" \
+  --out "out/voxel_vertical" \
+  --aspect 9:16 \
+  --audio sfx
+
+# 3. 锁定种子 / 开启多树群组 / 可选 Matrix 绿码溶解尾声 / 自定义 BGM 自动卡点
+python scripts/render.py \
+  --inputs "clip1.mp4" "clip2.mp4" "clip3.mp4" \
+  --out "out/voxel_pure_xmas" \
+  --preset christmas_pure \
+  --seed 2026 \
+  --multi-tree \
+  --matrix-outro \
+  --bgm "my_christmas_song.mp3"
+```
+
+在无 GPU 的 Agent 沙箱 / Linux / macOS 中安装纯 CPU 依赖 `requirements.txt` 即可自动纯 CPU 运行（也可加 `--no-gpu` 显式指定）；在当前 Windows 本地工作区请使用 `.\.venv-3d\Scripts\python.exe` 运行（内置 FFmpeg 9.0.2，无需系统 PATH 含 `ffmpeg`/`ffprobe`）。输出包含 `output.mp4`（H.264 `yuv420p` + AAC）与 3×3 标注质检接触表 `qa_keyframes.jpg`（可用 `--no-qa` 关闭）。
