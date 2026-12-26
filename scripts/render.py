@@ -679,12 +679,12 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--matrix-outro",
         action="store_true",
-        help="Enable optional 1.8s Matrix green ASCII code-rain dissolve outro (default: off).",
+        help="Enable 1.8s Matrix green ASCII code-rain dissolve outro (default: enabled).",
     )
     parser.add_argument(
         "--no-matrix-outro",
         action="store_true",
-        help="Disable Matrix green ASCII code-rain dissolve outro (default behavior; kept for compatibility).",
+        help="Disable 1.8s Matrix green ASCII code-rain dissolve outro.",
     )
     parser.add_argument(
         "--no-gpu",
@@ -863,7 +863,7 @@ def _merge_raw_config(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
         raw["matrix_outro"] = True
     elif args.no_matrix_outro:
         raw["matrix_outro"] = False
-    raw.setdefault("matrix_outro", False)
+    raw.setdefault("matrix_outro", True)
 
     if args.no_occlusion:
         raw["occlusion"] = False
@@ -970,7 +970,7 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
     est_mode = raw_cfg.get("mode", "auto")
     if est_mode == "auto":
         est_mode = "single" if len(raw_cfg["inputs"]) == 1 else "montage"
-    default_single_dur = 11.0 if raw_cfg.get("matrix_outro", False) else 8.0
+    default_single_dur = 6.8 if raw_cfg.get("matrix_outro", True) else 5.0
     est_dur = float(
         raw_cfg.get("duration") or (default_single_dur if est_mode == "single" else 21.0)
     )
@@ -1359,11 +1359,18 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
                                     active_scene, config.width, config.height
                                 )
                             )
+                            # Respect foreground occlusion & content_box clipping seamlessly during Matrix dissolve
+                            tree_luma_m = res["tree_mask_luma"]
+                            refl_luma_m = res["reflection_luma"]
+                            if occ_mask is not None and occ_mask.size > 0 and occ_mask.shape[:2] == tree_luma_m.shape[:2]:
+                                vis_f = np.clip(1.0 - occ_mask, 0.0, 1.0)
+                                tree_luma_m = tree_luma_m * vis_f
+                                refl_luma_m = refl_luma_m * vis_f
                             final_rgb = matrix_renderer.render_frame(
                                 bg_rgb=graded_bg,
                                 composite_rgb=composite_rgb,
-                                tree_mask_luma=res["tree_mask_luma"],
-                                reflection_luma=res["reflection_luma"],
+                                tree_mask_luma=tree_luma_m,
+                                reflection_luma=refl_luma_m,
                                 star_points=eff_stars,
                                 progress=outro_prog,
                                 time_sec=t,

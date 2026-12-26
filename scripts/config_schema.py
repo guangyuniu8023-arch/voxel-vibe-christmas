@@ -1532,14 +1532,14 @@ def build_render_config(
         width, height = resolve_canvas_size(aspect, probed_inputs, max_size=max_size)
     aspect_portrait = height > width
 
-    # Tree-only clean defaults: cold_open, flashback, matrix_outro all default OFF (opt-in via flags)
+    # Tree-only clean defaults: cold_open & flashback default OFF; Matrix green code-rain outro defaults ON
     cold_open = bool(raw_cfg.get("cold_open", False))
     if mode == "single":
         cold_open = False
     flashback = bool(raw_cfg.get("flashback", False))
     if mode == "single":
         flashback = False
-    matrix_outro = bool(raw_cfg.get("matrix_outro", False))
+    matrix_outro = bool(raw_cfg.get("matrix_outro", True))
 
     # Natural duration (NEVER force short inputs to stretch out to play the whole 21s track!):
     # - 1 photo: ~5.0s (1 crisp complete bouncy tree emergence + brief sparkle hold)
@@ -1685,9 +1685,10 @@ def build_render_config(
         #   - 4~8 inputs: all 3 Christmas trees first, then distinct non-repeating botanicals (pink_sakura, cyan_bonsai, ...)
         n_scenes = len(inputs)
         cold_end = 0.28 if cold_open else 0.0
-        usable_dur = max(1.0, duration - cold_end)
+        # Reserve matrix_outro_dur strictly on the tail of the final scene so every input keeps full live growth time
+        live_usable = max(1.0, duration - cold_end - matrix_outro_dur)
         raw_sum = sum(per_scene_durs) if per_scene_durs else float(n_scenes) * 4.5
-        t_scale = usable_dur / max(raw_sum, 0.5)
+        t_scale = live_usable / max(raw_sum, 0.5)
 
         seq_rng = np.random.default_rng((seed ^ 0x5A3C91) & 0x7FFFFFFF)
         xmas_order = list(CHRISTMAS_HERO_ARCHETYPES)
