@@ -249,8 +249,8 @@ class DepthOcclusionEngine:
             mask_c = np.clip(mask_c, 0.0, 1.0)
             if refine:
                 mask_c = _guided_refine(crop, mask_c, radius=6, eps=2e-3)
-            # Crisp studio curve removing background halo while preserving sunlit caps/hair boundary
-            mask_c = np.clip((mask_c - 0.22) / 0.48, 0.0, 1.0).astype(np.float32)
+            # Crisp studio curve removing background halo while preserving sunlit caps/hair/clothing
+            mask_c = np.clip((mask_c - 0.18) / 0.46, 0.0, 1.0).astype(np.float32)
             if x0 == 0 and y0 == 0 and x1 == w and y1 == h:
                 return mask_c
             full = np.zeros((h, w), dtype=np.float32)
@@ -403,37 +403,56 @@ class DepthOcclusionEngine:
             occ = np.maximum(occ, occ_depth)
 
         # 3. Razor-sharp PP-HumanSeg V2 foreground person occluder (hair/shoulder/bag/clothing studio seams!)
-        if hm is not None and float(np.max(hm)) > 0.28:
-            hm_bin = (hm > 0.28).astype(np.uint8)
-            k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        # Guarantees dominant foreground subjects NEVER get blocked by branches, gifts, or bloom —
+        # works reliably BOTH with Depth Anything V2 (onnxruntime) AND pure cv2.dnn fallback!
+        if hm is not None and float(np.max(hm)) > 0.24:
+            hm_bin = (hm > 0.24).astype(np.uint8)
+            k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
             hm_bin = cv2.morphologyEx(hm_bin, cv2.MORPH_CLOSE, k_close)
             n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(hm_bin, connectivity=8)
             fg_human = np.zeros((h, w), dtype=np.float32)
-            min_area = max(120, int(0.004 * (bx1 - bx0) * (by1 - by0)))
+            box_area = max(1, (bx1 - bx0) * (by1 - by0))
+            box_y0_n = by0 / float(max(1, h))
+            box_y1_n = by1 / float(max(1, h))
+            box_h_n = max(0.15, box_y1_n - box_y0_n)
+            min_area = max(100, int(0.0035 * box_area))
             for lbl in range(1, n_lbl):
                 area = int(stats[lbl, cv2.CC_STAT_AREA])
                 if area < min_area:
                     continue
                 comp_mask = labels == lbl
+                area_frac = area / float(box_area)
                 py_bottom = (int(stats[lbl, cv2.CC_STAT_TOP]) + int(stats[lbl, cv2.CC_STAT_HEIGHT])) / float(max(1, h))
+                touches_bottom = py_bottom >= box_y1_n - 0.045 * box_h_n
+                is_hero_fg = area_frac >= 0.025 and (
+                    touches_bottom or py_bottom >= box_y0_n + 0.65 * box_h_n
+                )
                 is_fg_person = False
                 if dm is not None:
                     d_vals = dm[comp_mask]
                     d_person = float(np.percentile(d_vals, 68))
-                    # Person is clearly closer in depth than tree anchor OR stands lower in foreground with close depth
-                    if d_person > d_base + 0.022:
+                    # 1. Strictly closer in 3D depth
+                    if d_person > d_base + 0.015:
                         is_fg_person = True
-                    elif py_bottom > anchor_y + 0.035 and d_person >= d_base - 0.015:
+                    # 2. Stands lower/closer in foreground with matching or closer depth
+                    elif py_bottom > anchor_y + 0.020 and d_person >= d_base - 0.030:
+                        is_fg_person = True
+                    # 3. Dominant foreground subject safety net: keep main subject cleanly in front of stray branches
+                    elif is_hero_fg and (touches_bottom or (d_person >= d_base - 0.070 and py_bottom >= anchor_y - 0.050)):
                         is_fg_person = True
                 else:
-                    # Without depth map, only occlude if person extends strictly below tree base (closer to camera)
-                    if py_bottom > anchor_y + 0.04:
+                    # Pure cv2.dnn fallback (no depth map): protect foreground & dominant portrait subjects
+                    if py_bottom > anchor_y + 0.015:
+                        is_fg_person = True
+                    elif touches_bottom and area_frac >= 0.015:
+                        is_fg_person = True
+                    elif is_hero_fg and py_bottom >= anchor_y - 0.060:
                         is_fg_person = True
 
                 if is_fg_person:
-                    # Dilate component mask slightly by 3px to capture full guided soft hair alpha from `hm`
+                    # Dilate component mask slightly to capture full guided soft hair/sleeve alpha from `hm`
                     comp_u8 = comp_mask.astype(np.uint8)
-                    comp_dil = cv2.dilate(comp_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+                    comp_dil = cv2.dilate(comp_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
                     fg_human = np.maximum(fg_human, hm * comp_dil.astype(np.float32))
 
             # Crisp foreground human silhouette dominates blurry depth halo around people

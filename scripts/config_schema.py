@@ -720,29 +720,86 @@ def _score_suitable_spots(
     cb = ycrcb[:, :, 2]
     skin = ((cr >= 130) & (cr <= 178) & (cb >= 76) & (cb <= 134) & (gray >= 48)).astype(np.float32)
     skin_smooth = cv2.GaussianBlur(skin, (15, 15), 0)
-    faces_norm = _detect_face_regions_norm(small, gray) if not has_3d_depth else []
+
+    # Extract structured person components from PP-HumanSeg V2 (works BOTH with AND without Depth Anything V2!)
+    has_human_seg = h_small is not None and float(np.max(h_small)) > 0.25
+    person_comps: list[dict[str, Any]] = []
+    if has_human_seg and h_small is not None:
+        h_bin = (h_small > 0.26).astype(np.uint8)
+        h_bin = cv2.morphologyEx(h_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        n_plbl, p_labels, p_stats, _ = cv2.connectedComponentsWithStats(h_bin, connectivity=8)
+        box_px_area = max(1, (sbx1 - sbx0) * (sby1 - sby0))
+        min_p_area = max(24, int(0.004 * box_px_area))
+        for lbl in range(1, n_plbl):
+            p_area = int(p_stats[lbl, cv2.CC_STAT_AREA])
+            if p_area < min_p_area:
+                continue
+            p_mask = p_labels == lbl
+            px1_i = int(p_stats[lbl, cv2.CC_STAT_LEFT])
+            py1_i = int(p_stats[lbl, cv2.CC_STAT_TOP])
+            pw_i = int(p_stats[lbl, cv2.CC_STAT_WIDTH])
+            ph_i = int(p_stats[lbl, cv2.CC_STAT_HEIGHT])
+            px2_i = px1_i + pw_i
+            py2_i = py1_i + ph_i
+            head_y2_i = min(py2_i, py1_i + max(3, int(round(ph_i * 0.38))))
+            head_mask = np.zeros((ah, aw), dtype=bool)
+            head_mask[py1_i:head_y2_i, px1_i:px2_i] = p_mask[py1_i:head_y2_i, px1_i:px2_i]
+            area_frac = p_area / float(box_px_area)
+            py2_n = py2_i / float(max(1, ah))
+            touches_bot = py2_n >= by1 - 0.045 * bh
+            d_pers: Optional[float] = None
+            if d_small is not None:
+                d_pers = float(np.percentile(d_small[p_mask], 68))
+            is_fg_subj = (
+                area_frac >= 0.016
+                or touches_bot
+                or (d_pers is not None and d_pers >= 0.36 and area_frac >= 0.007)
+                or (py2_n >= by0 + 0.68 * bh and area_frac >= 0.008)
+            )
+            person_comps.append(
+                {
+                    "mask": p_mask,
+                    "head_mask": head_mask,
+                    "area": max(1, p_area),
+                    "head_area": max(1, int(np.sum(head_mask))),
+                    "area_frac": area_frac,
+                    "x1": px1_i / float(aw),
+                    "y1": py1_i / float(ah),
+                    "x2": px2_i / float(aw),
+                    "y2": py2_n,
+                    "touches_bottom": touches_bot,
+                    "d_person": d_pers,
+                    "is_fg": is_fg_subj,
+                }
+            )
+
+    fg_people = [p for p in person_comps if p["is_fg"]]
+    min_fg_y2 = min((p["y2"] for p in fg_people), default=by1)
+    faces_norm = _detect_face_regions_norm(small, gray) if (not has_human_seg) else []
 
     hazard_map = np.clip(
         0.38 * sal_norm
         + 0.28 * edge_norm
         + 0.25 * bright_blobs
         + 0.16 * sat
-        + (0.45 if has_3d_depth else 1.35) * skin_smooth,
+        + (0.35 if (has_3d_depth or has_human_seg) else 1.35) * skin_smooth,
         0.0,
         2.5,
     )
 
     # Planar surface search STRICTLY inside `content_box` and strictly BELOW `horizon_y`
+    # Include receding mid-ground planes down to `0.54*bh` so trees can stand cleanly BEHIND full-body foreground people!
     x_lo = bx0 + bw * (0.17 if eff_portrait else 0.18)
     x_hi = bx1 - bw * (0.17 if eff_portrait else 0.18)
-    y_lo = max(horizon_y + 0.09 * bh, by0 + bh * 0.60)
+    y_lo = max(horizon_y + 0.07 * bh, by0 + bh * 0.54)
     y_hi = by1 - bh * 0.095
     if y_lo >= y_hi - 0.04 * bh:
-        y_lo = max(by0 + 0.54 * bh, y_hi - 0.16 * bh)
+        y_lo = max(by0 + 0.50 * bh, y_hi - 0.16 * bh)
     x_grid = np.linspace(x_lo, x_hi, 17)
-    y_grid = np.linspace(y_lo, y_hi, 11)
+    y_grid = np.linspace(y_lo, y_hi, 13)
 
-    raw_candidates: list[tuple[float, float, float, float]] = []
+    # Store `(blocks_fg_person, score, x, y, scale)` so non-blocking candidates ALWAYS outrank blocking ones
+    raw_tagged: list[tuple[bool, float, float, float, float]] = []
 
     for y in y_grid:
         yf = float(y)
@@ -767,15 +824,19 @@ def _score_suitable_spots(
             px0 = max(sbx0, int(round((xf - strip_rx) * aw)))
             px1 = min(sbx1, max(px0 + 3, int(round((xf + strip_rx) * aw))))
 
+            # Hard foot-on-person rejection ALWAYS active whenever PP-HumanSeg V2 is available
+            # (even in minimal CPU sandboxes without onnxruntime!)
+            if h_small is not None:
+                h_foot_patch = h_small[fy0:py1, px0:px1]
+                if h_foot_patch.size > 0 and float(np.mean(h_foot_patch)) > 0.14:
+                    continue
+
             # Sample local anchor ground depth if Depth Anything V2 map is available
             anchor_depth: Optional[float] = None
             if d_small is not None:
                 d_patch_foot = d_small[fy0:py1, px0:px1]
                 if h_small is not None:
                     h_foot_patch = h_small[fy0:py1, px0:px1]
-                    # Reject placing tree base directly onto a person's body/shoes!
-                    if float(np.mean(h_foot_patch)) > 0.20:
-                        continue
                     valid_d = h_foot_patch < 0.25
                     if int(np.sum(valid_d)) >= 6:
                         anchor_depth = float(np.median(d_patch_foot[valid_d]))
@@ -880,38 +941,112 @@ def _score_suitable_spots(
                     + max(0.0, below_row - 0.50) * 0.40
                 )
 
-            # 5. Canopy visibility & 3D Foreground/Background Occlusion Layering!
+            # 5. Strict Person-Protection & Priority Placement:
+            #    Priority 1: Clearly open space (zero person overlap!)
+            #    Priority 2: Cleanly BEHIND a foreground person (person stands in front via Z-occlusion!)
+            #    FORBIDDEN: Standing IN FRONT OF & blocking any foreground/subject person!
             canopy_hazard = float(np.mean(hazard_map[cy0:cy1, cx0:cx1]))
             canopy_clear = 1.0 - min(1.0, canopy_hazard * (0.28 if has_3d_depth else 0.45))
             skin_penalty = 0.0
             face_penalty = 0.0
             occlusion_term = 0.0
+            blocks_fg_person = False
 
-            if has_3d_depth and d_small is not None and anchor_depth is not None:
+            can_area = max(1, (cy1 - cy0) * (cx1 - cx0))
+
+            if person_comps:
+                fg_human_behind_ov = 0.0
+                total_fg_human_ov = 0.0
+                block_penalty = 0.0
+                bg_human_penalty = 0.0
+
+                for p in person_comps:
+                    p_ov_px = int(np.sum(p["mask"][cy0:cy1, cx0:cx1]))
+                    if p_ov_px == 0:
+                        # Also guard against planting tree base directly in front of a foreground subject's shoes
+                        if (
+                            p["is_fg"]
+                            and (p["x1"] - 0.025 * bw) <= xf <= (p["x2"] + 0.025 * bw)
+                            and yf >= p["y2"] - 0.015 * bh
+                            and not p["touches_bottom"]
+                        ):
+                            blocks_fg_person = True
+                            block_penalty += 2.6
+                        continue
+
+                    tree_ov = p_ov_px / float(can_area)
+                    person_ov = p_ov_px / float(p["area"])
+                    head_ov = int(np.sum(p["head_mask"][cy0:cy1, cx0:cx1])) / float(p["head_area"])
+
+                    if p["is_fg"]:
+                        total_fg_human_ov += tree_ov
+                        # Is the tree strictly BEHIND this foreground person?
+                        if anchor_depth is not None and p["d_person"] is not None:
+                            behind_p = (anchor_depth < p["d_person"] - 0.025) and (
+                                p["touches_bottom"] or yf <= p["y2"] - 0.015 * bh
+                            )
+                        else:
+                            behind_p = (
+                                (p["touches_bottom"] and yf <= by1 - 0.11 * bh)
+                                or yf <= p["y2"] - 0.045 * bh
+                            )
+
+                        if behind_p:
+                            fg_human_behind_ov += tree_ov
+                        else:
+                            # Tree stands IN FRONT OF a foreground person -> strongly reject blocking!
+                            if head_ov > 0.02 or person_ov > 0.05 or tree_ov > 0.04:
+                                blocks_fg_person = True
+                            block_penalty += 9.5 * head_ov + 6.5 * person_ov + 5.0 * tree_ov + (1.2 if blocks_fg_person else 0.0)
+                    else:
+                        # Distant background person: still avoid covering their face/body needlessly
+                        bg_human_penalty += 2.2 * head_ov + 1.3 * person_ov
+
+                occlusion_term -= block_penalty + bg_human_penalty
+
+                # Evaluate non-blocking foreground depth occlusion (people + benches/planters/bags)
+                if has_3d_depth and d_small is not None and anchor_depth is not None:
+                    d_can = d_small[cy0:cy1, cx0:cx1]
+                    h_can = h_small[cy0:cy1, cx0:cx1] if h_small is not None else np.zeros_like(d_can)
+                    fg_occ = (d_can > anchor_depth + 0.055) | ((h_can > 0.28) & (d_can >= anchor_depth - 0.015))
+                    fg_occ_frac = float(np.mean(fg_occ))
+                    crown_rows = max(2, int(round(fg_occ.shape[0] * 0.36)))
+                    crown_occ_frac = float(np.mean(fg_occ[:crown_rows, :]))
+                else:
+                    fg_occ_frac = fg_human_behind_ov
+                    crown_occ_frac = 0.0
+                    if h_small is not None and fg_human_behind_ov > 0.0:
+                        crown_rows = max(2, int(round((cy1 - cy0) * 0.36)))
+                        crown_occ_frac = float(np.mean(h_small[cy0 : cy0 + crown_rows, cx0:cx1] > 0.28))
+
+                if not blocks_fg_person:
+                    if total_fg_human_ov < 0.035:
+                        # PRIORITY 1: Clearly open horizontal area with zero blocking of foreground people!
+                        occlusion_term += 0.62
+                    elif fg_occ_frac <= 0.38 and crown_occ_frac <= 0.40:
+                        # PRIORITY 2: Cleanly BEHIND foreground person (person stands in front, >=60% tree visible!)
+                        peak_w = 1.0 - abs(fg_occ_frac - 0.18) / 0.24
+                        occlusion_term += 0.34 + 0.18 * max(0.0, peak_w)
+                    if fg_occ_frac > 0.40:
+                        occlusion_term -= 3.6 * (fg_occ_frac - 0.40)
+                    if crown_occ_frac > 0.40:
+                        occlusion_term -= 2.4 * (crown_occ_frac - 0.40)
+
+            elif has_3d_depth and d_small is not None and anchor_depth is not None:
+                # No people detected: reward natural non-human foreground depth layering (benches/planters/foliage)
                 d_can = d_small[cy0:cy1, cx0:cx1]
-                h_can = h_small[cy0:cy1, cx0:cx1] if h_small is not None else np.zeros_like(d_can)
-                # Foreground pixels strictly closer than tree base -> will stand IN FRONT of tree!
-                fg_occ = (d_can > anchor_depth + 0.055) | ((h_can > 0.35) & (d_can >= anchor_depth - 0.015))
+                fg_occ = d_can > anchor_depth + 0.055
                 fg_occ_frac = float(np.mean(fg_occ))
                 crown_rows = max(2, int(round(fg_occ.shape[0] * 0.36)))
                 crown_occ_frac = float(np.mean(fg_occ[:crown_rows, :]))
-
-                # Background person (BEHIND tree): still avoid burying a background person's upper body/face
-                bg_human_frac = float(np.mean((h_can > 0.35) & (d_can < anchor_depth - 0.025)))
-
-                if 0.05 <= fg_occ_frac <= 0.40 and crown_occ_frac <= 0.42:
-                    # SWEET SPOT: partial foreground occlusion (person/bag/bench cleanly in front of tree!)
-                    # Peak reward around 18-26% overlap -> unmistakable 3D spatial depth!
-                    peak_w = 1.0 - abs(fg_occ_frac - 0.22) / 0.24
-                    occlusion_term += 0.34 + 0.26 * max(0.0, peak_w)
-                elif fg_occ_frac > 0.44:
-                    # Never bury more than half the tree behind a foreground blocker
-                    occlusion_term -= 3.2 * (fg_occ_frac - 0.44)
-                if crown_occ_frac > 0.44:
-                    occlusion_term -= 2.2 * (crown_occ_frac - 0.44)
-
-                occlusion_term -= 1.85 * bg_human_frac
+                if 0.04 <= fg_occ_frac <= 0.34 and crown_occ_frac <= 0.38:
+                    occlusion_term += 0.24
+                elif fg_occ_frac > 0.38:
+                    occlusion_term -= 3.2 * (fg_occ_frac - 0.38)
+                if crown_occ_frac > 0.40:
+                    occlusion_term -= 2.2 * (crown_occ_frac - 0.40)
             else:
+                # Fallback when neither PP-HumanSeg nor Depth Anything V2 loaded
                 canopy_skin = float(np.max(skin_smooth[cy0:cy1, cx0:cx1]))
                 skin_penalty = 0.85 * min(1.0, canopy_skin * 2.6)
                 if faces_norm:
@@ -920,18 +1055,28 @@ def _score_suitable_spots(
                         fw, fh = fx2 - fx1, fy2n - fy1n
                         pad_x = min(0.05, 0.18 * fw)
                         face_pad = (max(0.0, fx1 - pad_x), max(0.0, fy1n - 0.18 * fh), min(1.0, fx2 + pad_x), min(1.0, fy2n + 0.22 * fh))
-                        torso_box = (max(0.0, fx1 - pad_x), fy2n, min(1.0, fx2 + pad_x), min(1.0, fy2n + 2.2 * fh))
+                        torso_box = (max(0.0, fx1 - pad_x), fy2n, min(1.0, fx2 + pad_x), min(1.0, fy2n + 2.4 * fh))
                         f_ov = _box_iou_overlap(tree_box, face_pad)
                         t_ov = _box_iou_overlap(tree_box, torso_box)
                         foot_on_person = 1.0 if (torso_box[0] <= xf <= torso_box[2] and face_pad[1] <= yf <= torso_box[3]) else 0.0
                         fcx = 0.5 * (fx1 + fx2)
                         col_prox = max(0.0, 1.0 - abs(xf - fcx) / max(0.14, min(0.24, fw * 0.70)))
-                        face_penalty = max(face_penalty, 3.0 * f_ov + 1.45 * t_ov + 1.35 * foot_on_person + 0.70 * col_prox)
+                        if f_ov > 0.04 or t_ov > 0.12 or foot_on_person > 0.5:
+                            blocks_fg_person = True
+                        face_penalty = max(face_penalty, 4.5 * f_ov + 2.4 * t_ov + 2.2 * foot_on_person + 0.80 * col_prox)
 
-            # 6. Grounding prior inside content_box (favors real foreground/mid-ground horizontal floors)
-            y_pref = by0 + (0.83 if eff_portrait else 0.84) * bh
-            y_bonus = math.exp(-0.5 * ((yf - y_pref) / (0.115 * bh)) ** 2)
-            mid_elev_pen = max(0.0, ((by0 + 0.72 * bh) - yf) * (0.95 if has_3d_depth else 1.65))
+            # 6. Grounding prior inside content_box:
+            #    When foreground people stand on mid-lower floor (`min_fg_y2 < 0.88`), shift grounding preference
+            #    smoothly behind their feet instead of dragging the tree forward in front of them!
+            y_pref_base = by0 + (0.83 if eff_portrait else 0.84) * bh
+            if fg_people and min_fg_y2 < by0 + 0.90 * bh:
+                y_pref = min(y_pref_base, max(y_lo + 0.05 * bh, min_fg_y2 - 0.04 * bh))
+            else:
+                y_pref = y_pref_base
+            y_bonus = math.exp(-0.5 * ((yf - y_pref) / (0.125 * bh)) ** 2)
+            # Relax elevation penalty when standing cleanly behind a foreground person on valid mid-ground floor
+            mid_elev_floor = min(by0 + 0.72 * bh, min_fg_y2 - 0.03 * bh) if fg_people else (by0 + 0.72 * bh)
+            mid_elev_pen = max(0.0, (mid_elev_floor - yf) * (0.65 if has_3d_depth else 1.35))
             box_cx = 0.5 * (bx0 + bx1)
             edge_comfort = 1.0 - 0.20 * ((abs(xf - box_cx) / max(0.18 * bw, (x_hi - x_lo) * 0.5)) ** 2.0)
 
@@ -949,7 +1094,11 @@ def _score_suitable_spots(
                 - skin_penalty
                 - face_penalty
             )
-            raw_candidates.append((float(score), round(xf, 4), round(yf, 4), sc))
+            raw_tagged.append((blocks_fg_person, float(score), round(xf, 4), round(yf, 4), sc))
+
+    # Hard priority gate: if ANY valid candidate does NOT block a foreground person, discard all blocking spots!
+    non_blocking = [(s, x, y, sc) for blk, s, x, y, sc in raw_tagged if not blk]
+    raw_candidates = non_blocking if non_blocking else [(s, x, y, sc) for _, s, x, y, sc in raw_tagged]
 
     if not raw_candidates:
         y_def = by0 + (0.82 if eff_portrait else 0.84) * bh
@@ -1006,10 +1155,10 @@ def _pick_random_spot(
     _, x, y, s = candidates[idx]
     x_lo = bx0 + bw * 0.17
     x_hi = bx1 - bw * 0.17
-    y_lo = max(horizon_y + 0.09 * bh, by0 + 0.60 * bh)
+    y_lo = max(horizon_y + 0.07 * bh, by0 + 0.54 * bh)
     y_hi = by1 - 0.095 * bh
     if y_lo >= y_hi - 0.04 * bh:
-        y_lo = max(by0 + 0.54 * bh, y_hi - 0.16 * bh)
+        y_lo = max(by0 + 0.50 * bh, y_hi - 0.16 * bh)
     jx = round(float(np.clip(x + rng.uniform(-0.012, 0.012) * bw, x_lo, x_hi)), 4)
     jy = round(float(np.clip(y + rng.uniform(-0.006, 0.006) * bh, y_lo, y_hi)), 4)
     # Preserve the depth-calibrated scale `s`, adjusting smoothly only for tiny vertical jitter
@@ -1232,7 +1381,7 @@ def auto_place_anchors(
         persp_depth = round(float(np.clip(depth_z * (0.34 * bh / dy_h), 0.55, 1.85)), 3)
         return AnchorSpec(
             x=round(float(np.clip(x, bx0 + 0.10 * bw, bx1 - 0.10 * bw)), 4),
-            y=round(float(np.clip(y, max(by0 + 0.54 * bh, horizon_y + 0.08 * bh), by1 - 0.08 * bh)), 4),
+            y=round(float(np.clip(y, max(by0 + 0.50 * bh, horizon_y + 0.06 * bh), by1 - 0.08 * bh)), 4),
             scale=round(float(scale), 4),
             archetype=arch,
             spawn_t=round(float(spawn_t), 3),
