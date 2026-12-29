@@ -21,7 +21,21 @@ from typing import Optional
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
-from scipy.signal import savgol_filter
+
+
+def _savgol_smooth(y: np.ndarray, window_length: int = 9, polyorder: int = 2) -> np.ndarray:
+    """Pure-NumPy Savitzky-Golay polynomial smoother (zero `scipy` dependency)."""
+    arr = np.asarray(y, dtype=np.float64)
+    n = len(arr)
+    win = min(int(window_length), n if n % 2 == 1 else n - 1)
+    if win < 3 or win <= polyorder:
+        return arr.copy()
+    half = win // 2
+    x = np.arange(-half, half + 1, dtype=np.float64)
+    A = np.vander(x, N=polyorder + 1, increasing=True)
+    coeffs = np.linalg.pinv(A)[0]
+    padded = np.pad(arr, (half, half), mode="edge")
+    return np.convolve(padded, coeffs[::-1], mode="valid")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent
@@ -522,9 +536,9 @@ def estimate_camera_motion(
     if n >= 7:
         win = min(9, n if n % 2 == 1 else n - 1)
         if win >= 5:
-            dx_cum = savgol_filter(dx_cum, window_length=win, polyorder=2)
-            dy_cum = savgol_filter(dy_cum, window_length=win, polyorder=2)
-            log_s_cum = savgol_filter(log_s_cum, window_length=win, polyorder=2)
+            dx_cum = _savgol_smooth(dx_cum, window_length=win, polyorder=2)
+            dy_cum = _savgol_smooth(dy_cum, window_length=win, polyorder=2)
+            log_s_cum = _savgol_smooth(log_s_cum, window_length=win, polyorder=2)
             dx_cum -= dx_cum[0]
             dy_cum -= dy_cum[0]
             log_s_cum -= log_s_cum[0]

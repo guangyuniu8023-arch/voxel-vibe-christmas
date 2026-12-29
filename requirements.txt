@@ -1,8 +1,7 @@
 numpy>=1.24
-Pillow>=10.0
 opencv-python-headless>=4.8
-scipy>=1.11
+Pillow>=10.0
 imageio-ffmpeg>=0.4.9
-onnxruntime>=1.16.0
-# Optional GPU acceleration (not required; runs 100% on pure CPU without GPU/OpenGL):
+# Optional accelerators (NOT required; zero extra install needed — runs out-of-the-box via NumPy + OpenCV cv2.dnn):
+# onnxruntime>=1.16.0
 # moderngl>=5.8

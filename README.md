@@ -5,7 +5,7 @@
 ## 核心视觉与动效特性
 
 - **100% 纯 CPU 沙箱就绪的 3D 微立方体素引擎（可选 GPU ModernGL 自动加速）**：
-  - 零 GPU / 零 OpenGL 依赖：在无显卡容器/Agent 沙箱中仅凭 `numpy + Pillow + opencv-python-headless + scipy + imageio-ffmpeg` 即可极速完成全部 3D 体素渲染、湿地面倒影、Bloom 辉光与 Matrix 代码雨（亦可传 `--no-gpu` 显式强制纯 CPU）；当环境存在可用 GPU 与可选 `moderngl` 时自动启用 OpenGL 加速。
+  - 零 GPU / 零 OpenGL / 零 `scipy` / 零强依赖 `onnxruntime`：在无显卡容器/端内 Agent 沙箱中仅凭最基础的 `numpy + Pillow + opencv-python-headless + ffmpeg/imageio-ffmpeg` 即可直接开箱运行全部 3D 体素渲染、OpenCV `cv2.dnn` 人像避让遮挡、湿地面倒影、Bloom 辉光与 Matrix 代码雨（亦可传 `--no-gpu` 显式强制纯 CPU）；当环境预装了可选 `onnxruntime` 或 `moderngl` 时自动启用 Depth Anything V2 深度增强与 OpenGL 加速。
   - 内置 8 种精细雕塑的 3D 体素原型：`christmas_pine`（经典红金彩球圣诞树 + 3D 蝴蝶结礼盒）、`red_ribbon_tree`（红金双螺旋丝带压轴大树）、`champagne_tree`（香槟金雾凇圣诞树）、`cyan_bonsai`（荧光青霓虹盆景）、`pink_sakura`（垂枝霓虹粉樱花）、`autumn_ginkgo`（暖金银杏）、`frosted_magnolia`（银白霜花灌木）、`mini_pine`（陪衬迷你雪松）。
   - **1:1 复刻「弹弹的」欠阻尼弹簧生长编舞**：暖金地面信标 → 弹性过冲升起的金色灯柱与动态拉升 1px 金色 3D HUD 盒 → 6 层上翘飞檐肋骨自下而上弹性爆开与螺旋星尘涡旋 → 暖香槟金渐变为本色的精致微立方体素弹跳涌现 + Squash & Stretch 挤压拉伸 3D 蝴蝶结礼盒 → 螺旋灯串缠绕、HUD 柔和退场 → 高潮 5 角星标大幅弹性弹射点亮，并实时同步至湿地面倒影与彩色环境漫反射光斑。
 - **视频锚点平面动态单应性跟踪 & 静图电影感运镜双引擎**：

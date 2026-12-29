@@ -1,4 +1,4 @@
-"""Audio beat detection (zero-librosa NumPy/SciPy STFT), festive procedural SFX synthesis,
+"""Audio beat detection (zero-librosa / zero-SciPy pure-NumPy STFT), festive procedural SFX synthesis,
 and synchronized soundtrack preparation for `voxel-vibe-christmas`.
 """
 
@@ -13,9 +13,70 @@ from typing import Optional
 import wave
 
 import numpy as np
-from scipy.signal import butter, find_peaks, sosfilt, stft
 
 from config_schema import RenderConfig, reference_slice_offset
+
+
+def _np_stft_mag(samples: np.ndarray, fs: int, nperseg: int = 1024, hop: int = 256) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy Hann-windowed STFT magnitude (replaces `scipy.signal.stft`)."""
+    sig = np.asarray(samples, dtype=np.float32)
+    pad = nperseg // 2
+    padded = np.pad(sig, (pad, pad), mode="constant")
+    n_frames = max(1, 1 + (len(padded) - nperseg) // hop)
+    idx = np.arange(nperseg, dtype=np.int64)[None, :] + (np.arange(n_frames, dtype=np.int64) * hop)[:, None]
+    idx = np.clip(idx, 0, max(0, len(padded) - 1))
+    win = np.hanning(nperseg).astype(np.float32)
+    frames = padded[idx] * win[None, :]
+    spec = np.abs(np.fft.rfft(frames, axis=1)).T.astype(np.float32)
+    times = (np.arange(n_frames, dtype=np.float64) * hop) / float(fs)
+    return times, spec
+
+
+def _np_find_peaks(x: np.ndarray, height: float = 0.0, distance: int = 1) -> np.ndarray:
+    """Pure-NumPy local-maximum peak finder with minimum spacing (replaces `scipy.signal.find_peaks`)."""
+    arr = np.asarray(x, dtype=np.float64)
+    n = len(arr)
+    if n < 3:
+        return np.empty(0, dtype=np.int64)
+    cand = np.flatnonzero((arr[1:-1] >= arr[:-2]) & (arr[1:-1] > arr[2:]) & (arr[1:-1] >= height)) + 1
+    if len(cand) == 0:
+        return np.empty(0, dtype=np.int64)
+    dist = max(1, int(distance))
+    order = cand[np.argsort(arr[cand])[::-1]]
+    keep = np.ones(n, dtype=bool)
+    picked: list[int] = []
+    for p in order:
+        if keep[p]:
+            picked.append(int(p))
+            lo = max(0, int(p) - dist + 1)
+            hi = min(n, int(p) + dist)
+            keep[lo:hi] = False
+    picked.sort()
+    return np.asarray(picked, dtype=np.int64)
+
+
+def _np_butter_lowpass(samples: np.ndarray, fs: int, cutoff_hz: float, order: int = 4) -> np.ndarray:
+    """Pure-NumPy zero-phase Butterworth lowpass via rFFT (replaces `scipy.signal.butter` + `sosfilt`)."""
+    sig = np.asarray(samples, dtype=np.float32)
+    if len(sig) < 8:
+        return sig.copy()
+    freqs = np.fft.rfftfreq(len(sig), d=1.0 / float(fs))
+    ratio = freqs / max(1e-3, float(cutoff_hz))
+    resp = (1.0 / np.sqrt(1.0 + np.power(ratio, 2 * order))).astype(np.float32)
+    return np.fft.irfft(np.fft.rfft(sig) * resp, n=len(sig)).astype(np.float32)
+
+
+def _np_butter_bandpass(samples: np.ndarray, fs: int, lo_hz: float, hi_hz: float, order: int = 2) -> np.ndarray:
+    """Pure-NumPy Butterworth bandpass via rFFT (replaces `scipy.signal.butter` + `sosfilt`)."""
+    sig = np.asarray(samples, dtype=np.float32)
+    if len(sig) < 8:
+        return sig.copy()
+    freqs = np.fft.rfftfreq(len(sig), d=1.0 / float(fs))
+    lp = 1.0 / np.sqrt(1.0 + np.power(freqs / max(1e-3, float(hi_hz)), 2 * order))
+    hp = 1.0 / np.sqrt(1.0 + np.power(max(1e-3, float(lo_hz)) / np.maximum(freqs, 1e-3), 2 * order))
+    resp = (lp * hp).astype(np.float32)
+    resp[0] = 0.0
+    return np.fft.irfft(np.fft.rfft(sig) * resp, n=len(sig)).astype(np.float32)
 
 
 def load_reference_beats(assets_dir: str) -> dict:
@@ -60,11 +121,10 @@ def detect_beats(audio_path: str, ffmpeg: str, target_duration: float) -> dict:
     src_dur = len(samples) / float(sr)
     out_dur = max(1.0, float(target_duration) if target_duration > 0 else src_dur)
 
-    # STFT spectral flux onset envelope
+    # STFT spectral flux onset envelope (pure NumPy)
     nperseg = 1024
     hop = 256
-    _, times, Zxx = stft(samples, fs=sr, nperseg=nperseg, noverlap=nperseg - hop, boundary="zeros")
-    mag = np.abs(Zxx).astype(np.float32)
+    times, mag = _np_stft_mag(samples, fs=sr, nperseg=nperseg, hop=hop)
     log_mag = np.log1p(10.0 * mag)
     flux = np.maximum(0.0, np.diff(log_mag, axis=1, prepend=log_mag[:, :1]))
     onset_env = np.mean(flux, axis=0).astype(np.float64)
@@ -103,7 +163,7 @@ def detect_beats(audio_path: str, ffmpeg: str, target_duration: float) -> dict:
 
     # Extract strong onset peaks
     min_peak_dist = max(2, int(round(frame_rate * 0.14)))
-    peak_idxs, _ = find_peaks(onset_norm, height=0.22, distance=min_peak_dist)
+    peak_idxs = _np_find_peaks(onset_norm, height=0.22, distance=min_peak_dist)
     onsets = [round(float(times[i]), 4) for i in peak_idxs if times[i] <= out_dur]
 
     # Phase-align regular beat grid to onset strength envelope
@@ -123,8 +183,7 @@ def detect_beats(audio_path: str, ffmpeg: str, target_duration: float) -> dict:
     half_beats = [round(float(t), 4) for t in np.arange(best_phase, out_dur - 1e-4, beat_period * 0.5)]
 
     # 50ms energy + low-band bass curves (repeating audio seamlessly if target_duration > src_dur)
-    sos = butter(4, 180.0 / (sr * 0.5), btype="low", output="sos")
-    bass_sig = sosfilt(sos, samples).astype(np.float32)
+    bass_sig = _np_butter_lowpass(samples, fs=sr, cutoff_hz=180.0, order=4)
 
     step_sec = 0.05
     n_steps = int(round(out_dur / step_sec)) + 1
@@ -219,8 +278,7 @@ def _comet_whoosh(dur: float, sr: int, rng: np.random.Generator) -> np.ndarray:
     t = np.arange(n, dtype=np.float32) / float(sr)
     u = t / max(1e-4, dur)
     noise = rng.standard_normal(n).astype(np.float32)
-    sos = butter(2, [600.0 / (sr * 0.5), 4200.0 / (sr * 0.5)], btype="band", output="sos")
-    band = sosfilt(sos, noise).astype(np.float32)
+    band = _np_butter_bandpass(noise, fs=sr, lo_hz=600.0, hi_hz=4200.0, order=2)
     band /= float(np.max(np.abs(band)) + 1e-6)
     env = np.sin(math.pi * np.clip(u, 0.0, 1.0)) ** 1.4
     # Rising magical glide tone

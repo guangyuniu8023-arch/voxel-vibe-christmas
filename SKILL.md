@@ -44,8 +44,8 @@ license: MIT
 2. **开箱即用智能随机选位 / 宿主 Agent 可选精控**：
    - **默认零配置即出大片（优先圣诞树，多素材互不重样，绝不挡前景人物）**：**强烈建议默认直接走零配置自动选位**，每张照片或视频会自动通过 `Depth Anything V2` + `PP-HumanSeg V2`（无 `onnxruntime` 时自动走 `cv2.dnn`）识别水平平面与前景人物，优先落位在**明确的开阔空地**或**前景人物后方**（绝不放到前景人物正前方遮挡主体）；1~3 个素材优先随机分配互不重复的 3 款圣诞树（`christmas_pine` / `red_ribbon_tree` / `champagne_tree`），第 4~8 个素材再依次补齐互不重样的粉樱花、青色盆景、金银杏等变体，并在 stdout JSON 输出 `seed`/`archetype`/`x`/`y`/`scale` 便于复现。
    - 仅当用户明确指定要放在某个具体地砖、台阶转角或门廊时，宿主 Agent 才需通过 `--config-file`（Windows PowerShell 下最稳）或 `--config-json` 传入自定义 `anchors`；若手动传坐标，**严禁把树锚点放到前景人物脚前或挡住人物面部/身体**，应放在人物身旁的开阔地面或人物身后更远平面（`y < 人物脚底 y`）。若想开启多棵陪衬树群组可加 `--multi-tree`。
-3. **单命令本地离线渲染（100% 纯 CPU 无 GPU 沙箱就绪）**：
-   - **纯 CPU 无 GPU / 无 OpenGL 端内沙箱直接可用**：仅依赖 `numpy`、`Pillow`、`opencv-python-headless`、`scipy`、`imageio-ffmpeg`（无需安装 `moderngl`，无需 GPU / OpenGL 上下文，无 GPU 时自动走极速纯 CPU 矢量化 3D 渲染管线；也可显式传 `--no-gpu` 强制纯 CPU）。若运行环境具备 GPU 且安装了可选 `moderngl`，会自动启用 OpenGL 加速。
+3. **单命令本地离线渲染（100% 纯 CPU 无 GPU 沙箱零安装开箱即用）**：
+   - **极简核心依赖（切勿因缺少可选包而中断执行！）**：仅依赖最基础的 `numpy`、`Pillow`、`opencv-python-headless` 与系统 `ffmpeg`（或 `imageio-ffmpeg`）；**完全不依赖 `scipy`，也不强依赖 `onnxruntime` 或 `moderngl`**！当沙箱未安装 `onnxruntime` 或 `moderngl` 时，脚本会自动走纯 CPU 矢量化 3D 渲染与 OpenCV `cv2.dnn` 运行内置 `PP-HumanSeg V2` 完成人物避让与前景遮挡——**严禁因缺少 `onnxruntime`/`scipy`/`moderngl` 而拒绝运行，直接执行 `scripts/render.py` 即可**！若运行环境已预装 `onnxruntime` 或 `moderngl`，脚本会自动启用增强深度平面与 GPU 加速。
    - **Windows 本地工作区**推荐使用 `.\.venv-3d\Scripts\python.exe`（切勿使用会指向应用商店空壳的 `python3`；内置 FFmpeg 9.0.2，无需系统 PATH 中有 `ffmpeg`/`ffprobe`）；Linux / macOS 沙箱直接使用已安装 `requirements.txt` 的 `python3` 即可。
    - 运行时**零外网请求、零向 Skill 目录写入**（临时音频/视频流全部置于系统临时目录）；日志严格输出至 `stderr`，`stdout` 仅输出一条干净的 JSON 汇总结果。
 
