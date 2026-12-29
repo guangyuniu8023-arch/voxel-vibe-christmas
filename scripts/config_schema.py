@@ -560,14 +560,14 @@ def _perspective_scale(
     eff_portrait = (bh / max(1e-4, bw * max(0.25, float(canvas_ar)))) > 1.02 if content_box != (0.0, 0.0, 1.0, 1.0) else aspect_portrait
 
     dy = max(0.08 * bh, float(y) - float(horizon_y))
-    elev_atten = 1.0 + 0.040 * max(0.0, float(pitch_deg))
-    ratio = (1.76 if eff_portrait else 2.08) / elev_atten
+    elev_atten = 1.0 + 0.036 * max(0.0, float(pitch_deg))
+    ratio = (1.96 if eff_portrait else 2.28) / elev_atten
     p_scale = ratio * dy
 
     if anchor_depth is not None and math.isfinite(float(anchor_depth)):
         # Depth Anything V2 normalized inverse depth: higher = closer foreground plane
         d_norm = float(np.clip((float(anchor_depth) - 0.14) / 0.72, 0.0, 1.0))
-        d_base_lo = 0.42 if eff_portrait else 0.44
+        d_base_lo = 0.48 if eff_portrait else 0.50
         d_span = 0.28 if eff_portrait else 0.30
         d_scale = (d_base_lo + d_span * d_norm) * bh / math.sqrt(elev_atten)
         raw_scale = 0.52 * p_scale + 0.48 * d_scale
@@ -575,13 +575,13 @@ def _perspective_scale(
         raw_scale = p_scale
 
     if eff_portrait:
-        scale = float(np.clip(raw_scale, 0.46 * bh, 0.66 * bh))
+        scale = float(np.clip(raw_scale, 0.52 * bh, 0.74 * bh))
     else:
-        scale = float(np.clip(raw_scale, 0.48 * bh, 0.70 * bh))
+        scale = float(np.clip(raw_scale, 0.54 * bh, 0.78 * bh))
 
     # Preserve crown star headroom inside content_box and keep canopy comfortably inside box width
-    max_headroom = max(0.32 * bh, (float(y) - by0 - 0.038 * bh) / 1.04)
-    max_width_scale = max(0.36 * bh, 0.96 * bw * max(0.35, float(canvas_ar)) / 0.66)
+    max_headroom = max(0.36 * bh, (float(y) - by0 - 0.032 * bh) / 1.03)
+    max_width_scale = max(0.40 * bh, 1.06 * bw * max(0.35, float(canvas_ar)) / 0.66)
     return round(float(min(scale, max_headroom, max_width_scale)), 4)
 
 
@@ -602,12 +602,21 @@ def _estimate_sky_mask(small_rgb: np.ndarray, edge_norm: np.ndarray) -> np.ndarr
     top_like = (lab_dist < 22.0) & (edge_norm < 0.32)
     cand = (blue_sky | bright_overcast | top_like).astype(np.uint8)
 
-    # Keep only connected components touching the top row (y=0)
+    # Keep only connected components touching the top row (y=0), and NEVER misclassify
+    # bright white indoor walls / studio backdrops (which reach below y=0.62) as outdoor sky!
     n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=4)
     sky = np.zeros((ah, aw), dtype=np.float32)
     for lbl in range(1, n_lbl):
         if int(stats[lbl, cv2.CC_STAT_TOP]) <= 2:
-            sky[labels == lbl] = 1.0
+            comp = labels == lbl
+            comp_bottom = (int(stats[lbl, cv2.CC_STAT_TOP]) + int(stats[lbl, cv2.CC_STAT_HEIGHT])) / float(max(1, ah))
+            blue_frac = float(np.mean(blue_sky[comp])) if np.any(comp) else 0.0
+            # Neutral bright white surface extending down past 65% height is an indoor wall, not sky
+            if comp_bottom > 0.66 and blue_frac < 0.15:
+                continue
+            sky[comp] = 1.0
+    # Sky rejection only applies to the upper 62% of the photo; lower ground/floor is never sky
+    sky[int(round(ah * 0.62)) :, :] = 0.0
     return cv2.GaussianBlur(sky, (9, 9), 0)
 
 
@@ -1020,17 +1029,31 @@ def _score_suitable_spots(
                         crown_occ_frac = float(np.mean(h_small[cy0 : cy0 + crown_rows, cx0:cx1] > 0.28))
 
                 if not blocks_fg_person:
+                    # Auto scale-up compensation when standing behind a foreground person so the upper tiers
+                    # and glowing crown star tower unmistakably ABOVE/BESIDE the subject!
+                    if fg_occ_frac >= 0.06:
+                        boost = 1.0 + min(0.24, fg_occ_frac * 0.75)
+                        max_hr = max(0.38 * bh, (yf - by0 - 0.028 * bh) / 1.03)
+                        max_ws = max(0.42 * bh, 1.12 * bw * max(0.35, float(aspect_ratio)) / 0.66)
+                        sc = round(float(min(sc * boost, 0.82 * bh, max_hr, max_ws)), 4)
+                        # Re-evaluate crown visibility with boosted tall tree so star always shines in the open!
+                        cy0_b = max(sby0, int(round(max(by0 + 0.015 * bh, yf - sc * 1.06) * ah)))
+                        crown_rows_b = max(2, int(round((cy1 - cy0_b) * 0.36)))
+                        if h_small is not None and cy0_b + crown_rows_b <= sby1:
+                            crown_occ_frac = float(np.mean(h_small[cy0_b : cy0_b + crown_rows_b, cx0:cx1] > 0.28))
+
                     if total_fg_human_ov < 0.035:
                         # PRIORITY 1: Clearly open horizontal area with zero blocking of foreground people!
-                        occlusion_term += 0.62
-                    elif fg_occ_frac <= 0.38 and crown_occ_frac <= 0.40:
-                        # PRIORITY 2: Cleanly BEHIND foreground person (person stands in front, >=60% tree visible!)
-                        peak_w = 1.0 - abs(fg_occ_frac - 0.18) / 0.24
-                        occlusion_term += 0.34 + 0.18 * max(0.0, peak_w)
-                    if fg_occ_frac > 0.40:
-                        occlusion_term -= 3.6 * (fg_occ_frac - 0.40)
-                    if crown_occ_frac > 0.40:
-                        occlusion_term -= 2.4 * (crown_occ_frac - 0.40)
+                        occlusion_term += 0.64
+                    elif fg_occ_frac <= 0.34 and crown_occ_frac <= 0.24:
+                        # PRIORITY 2: Cleanly BEHIND foreground person with towering visible upper tree & crown star!
+                        peak_w = 1.0 - abs(fg_occ_frac - 0.16) / 0.22
+                        occlusion_term += 0.36 + 0.20 * max(0.0, peak_w)
+                    # Strict prominence floor: never let >36% of tree or >24% of crown/star disappear behind subject!
+                    if fg_occ_frac > 0.35:
+                        occlusion_term -= 4.4 * (fg_occ_frac - 0.35)
+                    if crown_occ_frac > 0.24:
+                        occlusion_term -= 3.8 * (crown_occ_frac - 0.24)
 
             elif has_3d_depth and d_small is not None and anchor_depth is not None:
                 # No people detected: reward natural non-human foreground depth layering (benches/planters/foliage)
@@ -1103,6 +1126,20 @@ def _score_suitable_spots(
     if not raw_candidates:
         y_def = by0 + (0.82 if eff_portrait else 0.84) * bh
         x_def = 0.5 * (bx0 + bx1)
+        # Smart fallback: pick the open side with lowest human_mask overlap instead of burying behind center subject!
+        if h_small is not None and float(np.max(h_small)) > 0.25:
+            best_fx, best_ov = x_def, 1e9
+            for frac_x in (0.24, 0.76, 0.32, 0.68, 0.50):
+                cx_t = bx0 + frac_x * bw
+                ix0 = max(sbx0, int(round((cx_t - 0.14 * bw) * aw)))
+                ix1 = min(sbx1, int(round((cx_t + 0.14 * bw) * aw)))
+                iy0 = max(sby0, int(round((by0 + 0.20 * bh) * ah)))
+                iy1 = min(sby1, int(round((y_def + 0.04 * bh) * ah)))
+                ov = float(np.mean(h_small[iy0:iy1, ix0:ix1])) if (ix1 > ix0 and iy1 > iy0) else 0.0
+                if ov < best_ov:
+                    best_ov = ov
+                    best_fx = cx_t
+            x_def = best_fx
         return [
             (
                 0.85,
@@ -1164,7 +1201,7 @@ def _pick_random_spot(
     # Preserve the depth-calibrated scale `s`, adjusting smoothly only for tiny vertical jitter
     dy_orig = max(0.08 * bh, y - horizon_y)
     dy_new = max(0.08 * bh, jy - horizon_y)
-    js = round(float(np.clip(s * (dy_new / dy_orig), 0.36 * bh, max(0.38 * bh, (jy - by0 - 0.04 * bh) / 1.04))), 4)
+    js = round(float(np.clip(s * (dy_new / dy_orig), 0.44 * bh, max(0.46 * bh, (jy - by0 - 0.030 * bh) / 1.03))), 4)
     return jx, jy, js
 
 
@@ -1404,9 +1441,13 @@ def auto_place_anchors(
     neon_strips: list[NeonStripSpec] = []
 
     if scene_role == "single":
-        # Christmas-tree-first priority: single input randomly picks 1 of the 3 hero Christmas trees
-        # (non-Christmas presets like sakura_night / cyber_bonsai still map via _map_archetype_for_preset).
-        raw_hero = str(rng.choice(CHRISTMAS_HERO_ARCHETYPES))
+        # Christmas-tree-first priority: pick 1 of the 3 hero Christmas trees.
+        # On very bright white indoor rooms (luma > 0.62), favor deep-emerald pine/red_ribbon for max pop!
+        bg_luma = float(np.mean(frame_rgb[::12, ::12])) / 255.0 if (frame_rgb is not None and frame_rgb.size > 0) else 0.4
+        if bg_luma > 0.62:
+            raw_hero = str(rng.choice(["christmas_pine", "red_ribbon_tree"]))
+        else:
+            raw_hero = str(rng.choice(CHRISTMAS_HERO_ARCHETYPES))
         hero_hud = ["380", "200"]
         spawn_t, grow_dur = 0.28, 2.20
     elif scene_role == "plaza":
@@ -1863,6 +1904,34 @@ def build_render_config(
                 batch.append(batch.pop(0))
             scene_archetypes.extend(batch)
         scene_archetypes = scene_archetypes[:n_scenes]
+
+        # Smart contrast routing: if champagne_tree is assigned alongside deep-green Christmas trees,
+        # place champagne_tree on the darker photo and deep-emerald pine/red_ribbon on bright white-wall photos!
+        if (
+            not archetype
+            and "champagne_tree" in scene_archetypes
+            and any(a in ("christmas_pine", "red_ribbon_tree") for a in scene_archetypes)
+            and len(scene_archetypes) == len(first_frames)
+        ):
+            lumas = []
+            for idx_l, frm_l in enumerate(first_frames):
+                an_l = scene_analyses[idx_l] if (scene_analyses and idx_l < len(scene_analyses)) else {}
+                lx0, ly0, lx1, ly1 = an_l.get("content_box", (0.0, 0.0, 1.0, 1.0))
+                fh_l, fw_l = frm_l.shape[:2]
+                crop_l = frm_l[int(ly0 * fh_l) : max(1, int(ly1 * fh_l)), int(lx0 * fw_l) : max(1, int(lx1 * fw_l))]
+                lumas.append(float(np.mean(crop_l[::8, ::8])) / 255.0)
+            champ_i = scene_archetypes.index("champagne_tree")
+            dark_cands = [
+                j for j, a in enumerate(scene_archetypes)
+                if a in ("christmas_pine", "red_ribbon_tree")
+            ]
+            if dark_cands:
+                best_dark = min(dark_cands, key=lambda j: lumas[j])
+                if lumas[champ_i] > lumas[best_dark] + 0.06 and lumas[champ_i] > 0.50:
+                    scene_archetypes[champ_i], scene_archetypes[best_dark] = (
+                        scene_archetypes[best_dark],
+                        scene_archetypes[champ_i],
+                    )
 
         arch_to_role = {
             "christmas_pine": "plaza",

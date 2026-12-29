@@ -967,18 +967,18 @@ def _build_christmas_pine(rng: np.random.Generator, gifts: int) -> VoxelModel:
         lobe_amp=0.14,
         tier_amp=0.17,
         taper_power=0.92,
-        core_emissive=0.02,
-        foliage_emissive_range=(0.04, 0.12),
-        size_range=(0.0095, 0.0148),
-        core_size_range=(0.0175, 0.0235),
+        core_emissive=0.04,
+        foliage_emissive_range=(0.08, 0.18),
+        size_range=(0.0108, 0.0165),
+        core_size_range=(0.0190, 0.0255),
     )
 
     bauble_pal = np.array(
         [
-            [0.92, 0.11, 0.14],  # crimson red
-            [0.80, 0.07, 0.10],  # ruby red
-            [0.98, 0.78, 0.22],  # rich gold
-            [1.00, 0.87, 0.40],  # champagne gold
+            [0.96, 0.10, 0.14],  # vivid crimson red
+            [0.85, 0.06, 0.10],  # deep ruby red
+            [1.00, 0.80, 0.18],  # rich festive gold
+            [1.00, 0.89, 0.36],  # luminous warm gold
         ],
         dtype=np.float32,
     )
@@ -989,13 +989,13 @@ def _build_christmas_pine(rng: np.random.Generator, gifts: int) -> VoxelModel:
         base_radius=base_r,
         y_min=0.07,
         y_max=0.96,
-        n_baubles=340,
+        n_baubles=380,
         palette=bauble_pal,
         weights=bauble_w,
-        emissive_val=0.45,
+        emissive_val=0.58,
         n_tiers=9,
         n_lobes=7,
-        size_range=(0.0115, 0.0165),
+        size_range=(0.0128, 0.0180),
     )
 
     light_pal = np.array(
@@ -1024,7 +1024,7 @@ def _build_christmas_pine(rng: np.random.Generator, gifts: int) -> VoxelModel:
         reveal_range=(0.68, 0.94),
     )
 
-    star_pos = _add_crown_star(batch, center_y=1.03, outer_r=0.074, rng=rng, voxel_size=0.0080)
+    star_pos = _add_crown_star(batch, center_y=1.03, outer_r=0.088, rng=rng, voxel_size=0.0086)
     _add_gift_boxes(batch, gifts, base_radius=base_r, rng=rng, style="classic")
 
     ribs = _build_pagoda_ribs(base_radius=base_r, top_y=0.95, n_tiers=6, n_spokes=8, phase=phase)
@@ -1035,7 +1035,7 @@ def _build_christmas_pine(rng: np.random.Generator, gifts: int) -> VoxelModel:
 
 def _build_red_ribbon_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
     batch = _VoxelBatch()
-    base_r = 0.295  # Tall slender hero conifer silhouette (S5 #445)
+    base_r = 0.335  # Lush grand hero conifer silhouette with bold crimson+gold ribbons
     phase = float(rng.uniform(0.0, 2.0 * math.pi))
 
     spruce_pal = np.array(
@@ -1155,7 +1155,7 @@ def _build_red_ribbon_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
         reveal_range=(0.68, 0.94),
     )
 
-    star_pos = _add_crown_star(batch, center_y=1.03, outer_r=0.072, rng=rng, voxel_size=0.0080)
+    star_pos = _add_crown_star(batch, center_y=1.03, outer_r=0.086, rng=rng, voxel_size=0.0086)
     _add_gift_boxes(batch, gifts, base_radius=base_r, rng=rng, style="classic")
 
     ribs = _build_pagoda_ribs(base_radius=base_r, top_y=0.95, n_tiers=6, n_spokes=8, phase=phase)
@@ -1166,26 +1166,26 @@ def _build_red_ribbon_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
 
 def _build_champagne_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
     batch = _VoxelBatch()
-    base_r = 0.365  # Opulent luxury crystal conifer (S4 #320)
+    base_r = 0.370  # Opulent luxury gold-emerald crystal conifer (high contrast even on bright indoor walls!)
     phase = float(rng.uniform(0.0, 2.0 * math.pi))
 
     sage_pal = np.array(
         [
-            [0.21, 0.33, 0.30],
-            [0.30, 0.42, 0.37],
-            [0.41, 0.50, 0.44],
-            [0.17, 0.27, 0.25],
+            [0.12, 0.27, 0.22],
+            [0.18, 0.35, 0.28],
+            [0.26, 0.42, 0.33],
+            [0.10, 0.21, 0.18],
         ],
         dtype=np.float32,
     )
-    sage_w = np.array([0.30, 0.32, 0.22, 0.16], dtype=np.float32)
+    sage_w = np.array([0.32, 0.32, 0.20, 0.16], dtype=np.float32)
 
     champagne_pal = np.array(
         [
-            [0.97, 0.93, 0.80],  # warm ivory pearl
-            [0.94, 0.84, 0.58],  # luminous champagne gold
-            [0.99, 0.96, 0.88],  # snow frost cream
-            [0.86, 0.73, 0.44],  # antique champagne gold
+            [0.96, 0.85, 0.48],  # rich burnished champagne gold
+            [0.92, 0.76, 0.34],  # deep antique gold
+            [0.99, 0.92, 0.66],  # luminous warm cream-gold
+            [0.84, 0.64, 0.24],  # amber bronze gold
         ],
         dtype=np.float32,
     )
@@ -1198,7 +1198,7 @@ def _build_champagne_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
         y_max=0.985,
         n_core=960,
         n_foliage=3250,
-        core_color=np.array([0.14, 0.20, 0.19], dtype=np.float32),
+        core_color=np.array([0.07, 0.15, 0.13], dtype=np.float32),
         foliage_palette=sage_pal,
         foliage_weights=sage_w,
         tip_palette=champagne_pal,
@@ -1207,19 +1207,19 @@ def _build_champagne_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
         lobe_amp=0.14,
         tier_amp=0.16,
         taper_power=0.88,
-        core_emissive=0.05,
+        core_emissive=0.04,
         foliage_emissive_range=(0.08, 0.22),
-        size_range=(0.0095, 0.0148),
-        core_size_range=(0.0175, 0.0235),
+        size_range=(0.0108, 0.0165),
+        core_size_range=(0.0190, 0.0255),
         vertical_blend=True,
     )
 
     orn_pal = np.array(
         [
-            [0.96, 0.84, 0.48],
-            [1.00, 0.95, 0.82],
-            [0.88, 0.72, 0.36],
-            [0.92, 0.88, 0.84],
+            [0.98, 0.78, 0.26],
+            [0.90, 0.16, 0.18],  # subtle ruby jewel accents for pop on bright walls
+            [0.92, 0.68, 0.20],
+            [1.00, 0.90, 0.56],
         ],
         dtype=np.float32,
     )
@@ -1229,14 +1229,14 @@ def _build_champagne_tree(rng: np.random.Generator, gifts: int) -> VoxelModel:
         base_radius=base_r,
         y_min=0.07,
         y_max=0.96,
-        n_baubles=280,
+        n_baubles=320,
         palette=orn_pal,
-        weights=np.array([0.34, 0.28, 0.22, 0.16], dtype=np.float32),
-        emissive_val=0.52,
+        weights=np.array([0.38, 0.20, 0.22, 0.20], dtype=np.float32),
+        emissive_val=0.62,
         n_tiers=9,
         n_lobes=8,
         taper_power=0.88,
-        size_range=(0.0115, 0.0160),
+        size_range=(0.0128, 0.0178),
     )
 
     gold_lights = np.array(

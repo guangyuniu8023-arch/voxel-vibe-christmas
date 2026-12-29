@@ -1110,8 +1110,9 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
             graded_bg,
             res["overlay_rgba"],
             res["reflection_rgba"],
-            bloom_intensity=0.72 + 0.14 * beat_pulse,
+            bloom_intensity=0.90 + 0.16 * beat_pulse,
             occlusion_mask=static_occ_by_scene.get(scene.index),
+            content_box=tuple(getattr(scene, "content_box", (0.0, 0.0, 1.0, 1.0))),
         )
 
     # Pre-plan QA capture checkpoints
@@ -1331,8 +1332,9 @@ def render_pipeline(raw_cfg: dict[str, Any], prefer_gpu: bool = True) -> dict[st
                             graded_bg,
                             res["overlay_rgba"],
                             res["reflection_rgba"],
-                            bloom_intensity=0.72 + 0.14 * beat_pulse,
+                            bloom_intensity=0.90 + 0.16 * beat_pulse,
                             occlusion_mask=occ_mask,
+                            content_box=tuple(getattr(active_scene, "content_box", (0.0, 0.0, 1.0, 1.0))),
                         )
 
                         # Save peak-bloom window frames of earlier scenes for zero-cost flashback strobe

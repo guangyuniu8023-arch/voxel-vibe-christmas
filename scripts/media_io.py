@@ -724,14 +724,19 @@ def apply_night_grade(frame_rgb: np.ndarray, strength: float = 0.72) -> np.ndarr
 
 def apply_bloom(
     overlay_rgba: np.ndarray,
-    threshold: float = 0.52,
-    intensity: float = 0.75,
+    threshold: float = 0.44,
+    intensity: float = 0.92,
     vis_mask_u8: Optional[np.ndarray] = None,
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
 ) -> np.ndarray:
     """Compute ultra-fast quarter-res multi-scale OpenCV Gaussian bloom/halation on bright RGBA pixels.
 
     When `vis_mask_u8` (`255` = visible, `0` = occluded by foreground object or outside content_box)
-    is provided, hidden voxels do not emit bloom and bloom never paints over foreground occluders.
+    is provided:
+      - Hidden voxels do not emit bloom, keeping foreground subjects' faces & bodies crisp.
+      - Allows a subtle photographic 28% optical edge light-wrap along the ~6px silhouette border
+        of foreground occluders (strictly inside `content_box`, zero pillarbox bleed!), so a giant
+        glowing Christmas tree standing behind a person visibly backlights their hair & shoulders!
     Returns `(H, W, 3)` uint8 additive glow RGB buffer (~4-6ms @ 1080p on pure CPU).
     """
     h, w = overlay_rgba.shape[:2]
@@ -754,17 +759,31 @@ def apply_bloom(
     bw4 = np.clip((luma4 - float(threshold)) * (1.0 / knee), 0.0, 1.0)
     bright4 = premul4 * (bw4 * bw4)[:, :, None]
 
-    b4 = cv2.GaussianBlur(bright4, (0, 0), sigmaX=5.0, sigmaY=5.0)
+    b4 = cv2.GaussianBlur(bright4, (0, 0), sigmaX=5.4, sigmaY=5.4)
     b12 = cv2.resize(b4, (w12, h12), interpolation=cv2.INTER_LINEAR)
-    b12 = cv2.GaussianBlur(b12, (0, 0), sigmaX=6.5, sigmaY=6.5)
+    b12 = cv2.GaussianBlur(b12, (0, 0), sigmaX=7.0, sigmaY=7.0)
 
-    glow4 = b4 * 0.72 + cv2.resize(b12, (w4, h4), interpolation=cv2.INTER_LINEAR) * 0.62
+    glow4 = b4 * 0.76 + cv2.resize(b12, (w4, h4), interpolation=cv2.INTER_LINEAR) * 0.68
     glow4 *= float(intensity)
     np.clip(glow4, 0.0, 1.0, out=glow4)
     glow4_u8 = (glow4 * 255.0 + 0.5).astype(np.uint8)
     glow_full = cv2.resize(glow4_u8, (w, h), interpolation=cv2.INTER_LINEAR)
     if vis_mask_u8 is not None and vis_mask_u8.shape[:2] == (h, w):
-        vis3 = cv2.cvtColor(vis_mask_u8, cv2.COLOR_GRAY2RGB)
+        # Optical backlight rim wrap (~30% warm edge spill onto 4-10px boundary of foreground subject)
+        blur_v = cv2.GaussianBlur(vis_mask_u8, (0, 0), sigmaX=max(2.5, min(w, h) * 0.0055))
+        rim_wrap = cv2.subtract(blur_v, vis_mask_u8)
+        eff_vis = cv2.addWeighted(vis_mask_u8, 1.0, rim_wrap, 0.42, 0.0)
+        # Strictly zero outside active content_box so bloom NEVER leaks onto pillarbox/letterbox margins!
+        cx0, cy0, cx1, cy1 = content_box
+        if cx0 > 0.001 or cy0 > 0.001 or cx1 < 0.999 or cy1 < 0.999:
+            bx0 = max(0, min(w - 1, int(round(cx0 * w))))
+            by0 = max(0, min(h - 1, int(round(cy0 * h))))
+            bx1 = max(bx0 + 1, min(w, int(round(cx1 * w))))
+            by1 = max(by0 + 1, min(h, int(round(cy1 * h))))
+            c_clip = np.zeros_like(eff_vis)
+            c_clip[by0:by1, bx0:bx1] = eff_vis[by0:by1, bx0:bx1]
+            eff_vis = c_clip
+        vis3 = cv2.cvtColor(eff_vis, cv2.COLOR_GRAY2RGB)
         glow_full = cv2.multiply(glow_full, vis3, scale=1.0 / 255.0)
     return glow_full
 
@@ -794,14 +813,17 @@ def composite_scene_frame(
     graded_bg_rgb: np.ndarray,
     overlay_rgba: np.ndarray,
     reflection_rgba: np.ndarray,
-    bloom_intensity: float = 0.72,
+    bloom_intensity: float = 0.90,
     occlusion_mask: Optional[np.ndarray] = None,
+    content_box: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
 ) -> np.ndarray:
     """Fast ROI + SIMD uint8 composite of wet-ground reflection, 3D voxel overlay, and bloom.
 
-    When `occlusion_mask` (`(H, W)` float32 in `[0, 1]`, `1.0` = foreground occluder closer than
-    the 3D tree or outside active content_box) is provided, foreground objects cleanly occlude
-    reflection, 3D voxels/gifts/ribs, AND bloom glow with zero halo bleeding.
+    Features:
+      - Adaptive bright-wall ambient separation halo directly behind the tree (strictly masked by
+        `1 - occlusion_mask` so foreground subjects are 100% untouched) so trees pop boldly off
+        white indoor walls & bright daylight rooms.
+      - Subtle optical golden rim light-wrap along foreground occluder silhouette edges.
     """
     out = graded_bg_rgb.copy()
     h, w = out.shape[:2]
@@ -839,11 +861,38 @@ def composite_scene_frame(
         obbox = _alpha_bbox(o_a_full)
         if obbox is not None:
             y0, y1, x0, x1 = obbox
-            bg_roi = out[y0:y1, x0:x1].astype(np.uint16)
-            o_rgb = overlay_rgba[y0:y1, x0:x1, :3].astype(np.uint16)
             o_a_roi = o_a_full[y0:y1, x0:x1]
             if vis_u8 is not None:
                 o_a_roi = cv2.multiply(o_a_roi, vis_u8[y0:y1, x0:x1], scale=1.0 / 255.0)
+
+            # 2a. Bright-background ambient depth halo behind tree silhouette (makes tree POP on white indoor walls!)
+            pad_h = max(14, min(42, int(round(min(h, w) * 0.028))))
+            hy0, hy1 = max(0, y0 - pad_h), min(h, y1 + pad_h)
+            hx0, hx1 = max(0, x0 - pad_h), min(w, x1 + pad_h)
+            bg_h_roi = out[hy0:hy1, hx0:hx1]
+            mean_bg_luma = float(np.mean(bg_h_roi[::4, ::4])) * (1.0 / 255.0)
+            if mean_bg_luma > 0.42:
+                # Smooth localized contact/depth darkening strictly behind visible tree pixels (0% on foreground people)
+                # Stronger subtle halo on bright white indoor walls so tree + crown star pop off cleanly!
+                halo_strength = float(np.clip((mean_bg_luma - 0.42) * 0.65, 0.0, 0.34))
+                if halo_strength > 0.015:
+                    a_pad = np.zeros((hy1 - hy0, hx1 - hx0), dtype=np.uint8)
+                    a_pad[y0 - hy0 : y1 - hy0, x0 - hx0 : x1 - hx0] = o_a_roi
+                    # Quarter-res fast blur for soft natural wall/room depth shadow
+                    hw_s = max(8, (hx1 - hx0) // 4)
+                    hh_s = max(8, (hy1 - hy0) // 4)
+                    a_s = cv2.resize(a_pad, (hw_s, hh_s), interpolation=cv2.INTER_AREA)
+                    a_s = cv2.GaussianBlur(a_s, (0, 0), sigmaX=max(2.8, pad_h * 0.32))
+                    a_blur = cv2.resize(a_s, (hx1 - hx0, hy1 - hy0), interpolation=cv2.INTER_LINEAR)
+                    if vis_u8 is not None:
+                        a_blur = cv2.multiply(a_blur, vis_u8[hy0:hy1, hx0:hx1], scale=1.0 / 255.0)
+                    # Darken factor in [1 - halo_strength .. 1.0]
+                    atten = np.clip(255.0 - a_blur.astype(np.float32) * halo_strength, 145.0, 255.0).astype(np.uint8)
+                    atten3 = cv2.cvtColor(atten, cv2.COLOR_GRAY2RGB)
+                    out[hy0:hy1, hx0:hx1] = cv2.multiply(bg_h_roi, atten3, scale=1.0 / 255.0)
+
+            bg_roi = out[y0:y1, x0:x1].astype(np.uint16)
+            o_rgb = overlay_rgba[y0:y1, x0:x1, :3].astype(np.uint16)
             a16 = o_a_roi[:, :, None].astype(np.uint16)
             inv_a16 = 255 - a16
             out[y0:y1, x0:x1] = ((bg_roi * inv_a16 + o_rgb * a16 + 127) // 255).astype(np.uint8)
@@ -852,13 +901,14 @@ def composite_scene_frame(
             if bloom_intensity > 1e-4:
                 glow_u8 = apply_bloom(
                     overlay_rgba,
-                    threshold=0.50,
+                    threshold=0.43,
                     intensity=bloom_intensity,
                     vis_mask_u8=vis_u8,
+                    content_box=content_box,
                 )
                 inv_out = cv2.bitwise_not(out)
-                screen_glow = cv2.multiply(inv_out, glow_u8, scale=0.88 / 255.0)
-                out = cv2.addWeighted(cv2.add(out, screen_glow), 1.0, glow_u8, 0.18, 0.0)
+                screen_glow = cv2.multiply(inv_out, glow_u8, scale=0.92 / 255.0)
+                out = cv2.addWeighted(cv2.add(out, screen_glow), 1.0, glow_u8, 0.22, 0.0)
 
     return out
 
